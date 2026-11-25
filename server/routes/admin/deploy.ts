@@ -1,3 +1,4 @@
+import path from "node:path";
 import { Router, type Response } from "express";
 import { requireAdmin, requireSameOrigin } from "../middleware";
 import {
@@ -31,12 +32,19 @@ import {
 } from "../../services/DeployGitPushService";
 import {
   resolveDeployWorkspace,
+  resolveExistingWorktreeForBranch,
 } from "../../services/DeployWorkspace";
 import {
   runLiveSync,
   runLiveSyncPreflight,
+  runOldDesignTestSync,
   runTestAutoSync,
 } from "../../services/DeployAutoSyncService";
+import {
+  testDesignBranch,
+  TEST_PUBLISH_NEW_BRANCH,
+  TEST_PUBLISH_OLD_DESIGN_BRANCH,
+} from "../../config/testPublishSources";
 import {
   githubLsRemoteEnabled,
   readDeployGitHubInfo,
@@ -71,6 +79,8 @@ import {
 } from "../../../shared/deploySystem";
 import { readDeployToolsInfo } from "../../services/DeployToolsService";
 import {
+  dispatchLiveDesignDeployWorkflow,
+  dispatchTestDeployWorkflow,
   readDeployWorkflowRunStatus,
   readTestSourceSnapshot,
 } from "../../services/DeployGhWorkflowService";
@@ -148,6 +158,14 @@ export interface DeployRouterOptions {
   resolveWorkspace?: typeof resolveDeployWorkspace;
   /** Test seam: override the automatic TEST sync. */
   runTestSync?: typeof runTestAutoSync;
+  /** Test seam: override the OLD-design sync into test/old-design. */
+  runOldDesignSync?: typeof runOldDesignTestSync;
+  /** Test seam: resolve an explicit design's existing worktree by branch. */
+  resolveSourceWorkspace?: (repoRoot: string, branch: string) => Promise<string | null>;
+  /** Test seam: override the TEST workflow dispatch. */
+  dispatchTest?: typeof dispatchTestDeployWorkflow;
+  /** Test seam: override the design-aware LIVE workflow dispatch. */
+  dispatchLiveDesign?: typeof dispatchLiveDesignDeployWorkflow;
   /** Test seam: override the LIVE sync preflight. */
   runLivePreflight?: typeof runLiveSyncPreflight;
   /** Test seam: override the LIVE sync action. */
@@ -210,6 +228,14 @@ export function createAdminDeployRouter(
   const runSwitch = options.runBranchSwitch ?? runBranchSwitch;
   const resolveWorkspace = options.resolveWorkspace ?? resolveDeployWorkspace;
   const runTestSync = options.runTestSync ?? runTestAutoSync;
+  const runOldDesignSync = options.runOldDesignSync ?? runOldDesignTestSync;
+  const resolveSourceWorkspace =
+    options.resolveSourceWorkspace ??
+    ((repoRoot: string, branch: string) =>
+      resolveExistingWorktreeForBranch(repoRoot, branch));
+  const dispatchTest = options.dispatchTest ?? dispatchTestDeployWorkflow;
+  const dispatchLiveDesign =
+    options.dispatchLiveDesign ?? dispatchLiveDesignDeployWorkflow;
   const runLivePreflight = options.runLivePreflight ?? runLiveSyncPreflight;
   const runLiveSyncAction = options.runLiveSync ?? runLiveSync;
   const executor = options.executor ?? createDeployExecutor();
@@ -287,6 +313,19 @@ export function createAdminDeployRouter(
     }).catch(() => null);
     if (!auth?.token) return process.env;
     return { ...process.env, [DEPLOY_GITHUB_TOKEN_ENV_KEY]: auth.token };
+  };
+
+  const GITHUB_DISPATCH_AUTH_REQUIRED_REASON =
+    "تعذّر بدء عملية GitHub: لا يوجد DEPLOY_GITHUB_TOKEN ولا جلسة gh صالحة في بيئة التطوير.";
+  const hasGithubDispatchToken = (
+    environment: Record<string, string | undefined>,
+  ): boolean => Boolean(environment[DEPLOY_GITHUB_TOKEN_ENV_KEY]?.trim());
+  const githubDispatchEnvironment = async (): Promise<{
+    environment: Record<string, string | undefined>;
+    ready: boolean;
+  }> => {
+    const environment = await resolveStatusGithubEnv();
+    return { environment, ready: hasGithubDispatchToken(environment) };
   };
 
   const router = Router();
@@ -446,6 +485,21 @@ export function createAdminDeployRouter(
       });
       return;
     }
+    const sourceRaw = typeof body.source === "string" ? body.source.trim() : "";
+    // The design is MANDATORY. A stale client that omits it is rejected; it is
+    // never inferred from the running server or from the local branch.
+    if (sourceRaw !== "OLD" && sourceRaw !== "NEW") {
+      res.status(400).json({
+        code: "DEPLOY_SOURCE_REQUIRED",
+        error:
+          "حدد التصميم (OLD أو NEW) قبل مزامنة TEST — لن تُفحص شجرة أخرى بدلًا عنه.",
+      });
+      return;
+    }
+    const design: "OLD" | "NEW" = sourceRaw;
+    const branch = testDesignBranch(design);
+    const repoRoot = process.cwd();
+
     if (syncInFlight || uploadInFlight) {
       res.status(409).json({
         code: "DEPLOY_SYNC_IN_PROGRESS",
@@ -455,12 +509,91 @@ export function createAdminDeployRouter(
     }
     syncInFlight = true;
     try {
-      const workspace = await resolveWorkspace({
-        environment: "TEST",
-        repoRoot: process.cwd(),
-        createLiveWorktree: false,
-      });
-      const result = await runTestSync({ workspace });
+      // Publish-only retry: the branch was already synced; re-dispatch the same
+      // approved SHA without re-uploading anything or creating an empty commit.
+      if (body.retryPublish === true) {
+        const sha = typeof body.expectedSha === "string" ? body.expectedSha.trim().toLowerCase() : "";
+        if (!/^[0-9a-f]{40}$/.test(sha)) {
+          res.status(400).json({
+            code: "DEPLOY_EXPECTED_SHA_REQUIRED",
+            error: "إعادة النشر تتطلب SHA معتمدًا كاملًا (40 حرفًا).",
+          });
+          return;
+        }
+        const github = await githubDispatchEnvironment();
+        if (!github.ready) {
+          res.status(409).json({
+            code: "DEPLOY_GITHUB_AUTH_REQUIRED",
+            error: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+          });
+          return;
+        }
+        const publish = await dispatchTest(
+          {
+            commit: sha,
+            cwd: repoRoot,
+            branch,
+            source: design,
+            expectedSha: sha,
+          },
+          github.environment,
+        );
+        res.json({ design, branch, retried: true, publish });
+        return;
+      }
+
+      let workspace: Awaited<ReturnType<typeof resolveDeployWorkspace>> | null = null;
+      let result: DeployBranchPushResult;
+      if (design === "NEW") {
+        const sourcePath = await resolveSourceWorkspace(
+          repoRoot,
+          TEST_PUBLISH_NEW_BRANCH,
+        );
+        if (!sourcePath) {
+          throw new Error(
+            `تعذّر العثور على Worktree لتصميم NEW على ${TEST_PUBLISH_NEW_BRANCH}.`,
+          );
+        }
+        workspace = {
+          environment: "TEST",
+          branch: TEST_PUBLISH_NEW_BRANCH,
+          path: sourcePath,
+          label: "مساحة TEST (NEW)",
+          created: false,
+        };
+        result = await runTestSync({ workspace });
+      } else {
+        const oldSource = await resolveSourceWorkspace(repoRoot, "main");
+        if (!oldSource) {
+          throw new Error("تعذّر العثور على Worktree لتصميم OLD على main.");
+        }
+        const existingTarget = await resolveSourceWorkspace(
+          repoRoot,
+          TEST_PUBLISH_OLD_DESIGN_BRANCH,
+        );
+        const worktreePath =
+          existingTarget ??
+          path.resolve(
+            path.dirname(oldSource),
+            `${path.basename(oldSource)}-old-test`,
+          );
+        result = await runOldDesignSync({
+          oldWorkspace: oldSource,
+          repoRoot,
+          worktreePath,
+        });
+      }
+
+      if (result.ok && result.skipped) {
+        const tipLabel = result.remoteSha
+          ? ` — رأس ${result.remoteSha.slice(0, 7)}`
+          : "";
+        result = {
+          ...result,
+          detail: `لا توجد تحديثات جديدة للتصميم ${design} على الفرع ${branch}${tipLabel}.`,
+        };
+      }
+
       try {
         const store = getStore();
         if (await store.isPersistent()) {
@@ -468,13 +601,51 @@ export function createAdminDeployRouter(
             action: result.ok ? "sync_test" : "sync_test_failed",
             environment: "TEST",
             result: result.ok ? "ok" : "rejected",
-            reason: result.detail,
+            reason: `[${design}→${branch}] ${result.detail}`,
           });
         }
       } catch {
         // Best-effort audit.
       }
-      res.json({ result, workspace });
+
+      // Dispatch the publish ONLY after a real push. A failed or skipped sync
+      // never publishes; a publish-only retry is available above.
+      let publish: unknown = null;
+      if (result.ok && result.pushed) {
+        const sha = (result.pushedSha ?? result.commitSha ?? "").toLowerCase();
+        const github = await githubDispatchEnvironment();
+        if (!github.ready) {
+          publish = {
+            kind: "blocked",
+            stage: "auth",
+            reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+          };
+        } else {
+          try {
+            publish = await dispatchTest(
+              {
+                commit: sha,
+                cwd: repoRoot,
+                branch,
+                source: design,
+                expectedSha: sha,
+              },
+              github.environment,
+            );
+          } catch (error) {
+            publish = {
+              kind: "blocked",
+              stage: "target",
+              reason:
+                error instanceof Error
+                  ? error.message
+                  : "تعذّر إرسال طلب النشر إلى GitHub.",
+            };
+          }
+        }
+      }
+
+      res.json({ result, workspace, design, branch, publish });
     } catch (error) {
       res.status(503).json({
         code: "DEPLOY_WORKSPACE_UNAVAILABLE",
@@ -964,15 +1135,25 @@ export function createAdminDeployRouter(
           return;
         }
         publishSource = bodySource;
-      } else if (bodySource !== null) {
-        // LIVE ignores source/expectedSha by design; still reject nonsense.
+      } else if (environment === "LIVE") {
+        // Design-aware LIVE only. There is no silent legacy fallback to main:
+        // the selected design and its exact SHA must be explicit.
         if (bodySource !== "OLD" && bodySource !== "NEW") {
           res.status(400).json({
-            code: "DEPLOY_INVALID_SOURCE",
-            error: "قيمة مصدر النشر غير صالحة — يُسمح بـ OLD أو NEW فقط.",
+            code: "DEPLOY_SOURCE_REQUIRED",
+            error: "نشر LIVE يتطلب اختيار التصميم OLD أو NEW صراحةً — لا يوجد رجوع صامت إلى OLD.",
           });
           return;
         }
+        if (!isFullPublishSha(bodyExpectedSha)) {
+          res.status(400).json({
+            code: "DEPLOY_EXPECTED_SHA_REQUIRED",
+            error: "نشر LIVE بالتصميم يتطلب SHA كاملًا معتمدًا (40 خانة).",
+          });
+          return;
+        }
+        publishSource = bodySource;
+        publishExpectedSha = bodyExpectedSha.toLowerCase();
       }
       const context = await readGitContext();
       const report = await collectChecks();
@@ -1021,6 +1202,91 @@ export function createAdminDeployRouter(
       let postDeploy: DeployPostDeployVerification | null = null;
       let deployDetail = DEPLOY_PUBLISH_NOTICE;
       if (!failedChecks) {
+        // Design-aware LIVE: dispatch the selected design + approved SHA
+        // directly to the LIVE workflow (which rolls out exactly that SHA).
+        // The legacy LIVE path (no source) keeps using the executor below.
+        if (environment === "LIVE" && publishSource && publishExpectedSha) {
+          const liveBranch =
+            publishSource === "OLD" ? "main" : TEST_PUBLISH_NEW_BRANCH;
+          const github = await githubDispatchEnvironment();
+          if (!github.ready) {
+            await store.recordAudit({
+              action: "publish_failed",
+              environment,
+              result: "rejected",
+              reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+            });
+            res.status(409).json({
+              code: "DEPLOY_GITHUB_AUTH_REQUIRED",
+              error: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+              design: publishSource,
+              branch: liveBranch,
+            });
+            return;
+          }
+          let liveDispatch;
+          try {
+            liveDispatch = await dispatchLiveDesign(
+              {
+                commit: publishExpectedSha,
+                cwd: process.cwd(),
+                source: publishSource,
+                expectedSha: publishExpectedSha,
+              },
+              github.environment,
+            );
+          } catch (error) {
+            await store.recordAudit({
+              action: "publish_failed",
+              environment,
+              result: "rejected",
+              reason: `تعذّر بدء عملية النشر: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            });
+            res.status(502).json({
+              code: "DEPLOY_EXECUTOR_FAILED",
+              error: "تعذّر بدء عملية النشر.",
+            });
+            return;
+          }
+          if (liveDispatch.kind !== "accepted") {
+            await store.recordAudit({
+              action: "publish_blocked",
+              environment,
+              result: "rejected",
+              reason: liveDispatch.reason,
+            });
+            res.status(409).json({
+              code: "DEPLOY_BLOCKED",
+              error: liveDispatch.reason,
+              stage: "stage" in liveDispatch ? liveDispatch.stage : null,
+              via: "github_actions",
+              design: publishSource,
+              branch: liveBranch,
+            });
+            return;
+          }
+          await store.recordAudit({
+            action: "publish_dispatched",
+            environment,
+            result: "accepted",
+            reason: `${liveDispatch.detail} (commit ${liveDispatch.commit.slice(0, 7)})`,
+          });
+          res.status(202).json({
+            code: "DEPLOY_GITHUB_DISPATCH_ACCEPTED",
+            detail: liveDispatch.detail,
+            target: null,
+            branch: liveDispatch.branch,
+            commit: liveDispatch.commit,
+            actionsUrl: liveDispatch.actionsUrl,
+            via: "github_actions",
+            worktree: context.git?.worktree ?? "unknown",
+            localChangesIgnored: false,
+            design: publishSource,
+          });
+          return;
+        }
         // Firebase CLI authentication is a PUBLISH-time requirement only when
         // the Firebase CLI path is used. TEST and LIVE publishes are both
         // dispatched to GitHub Actions and never run the Firebase CLI from the

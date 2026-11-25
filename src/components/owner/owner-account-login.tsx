@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { KeyRound, Loader2, ShieldCheck, Smartphone } from "lucide-react";
+import { KeyRound, Loader2, ShieldAlert, ShieldCheck, Smartphone } from "lucide-react";
 import { normalizePhoneDigits } from "@shared/phone";
 
 import { Button } from "@/components/ui/button";
@@ -24,17 +24,21 @@ import {
 interface OwnerAccountLoginProps {
   onAuthenticated: () => void;
   onBusyChange?: (busy: boolean) => void;
+  /** Switch to the existing property-number login (legacy) method. */
+  onUsePropertyLogin?: () => void;
 }
 
 export function OwnerAccountLogin({
   onAuthenticated,
   onBusyChange,
+  onUsePropertyLogin,
 }: OwnerAccountLoginProps) {
   const [phone, setPhone] = useState("");
   const [code, setCode] = useState("");
   const [challenge, setChallenge] = useState<OwnerAccountChallenge | null>(null);
   const [error, setError] = useState("");
   const [isBusy, setIsBusy] = useState(false);
+  const [requiresVerification, setRequiresVerification] = useState(false);
 
   useEffect(() => {
     onBusyChange?.(isBusy);
@@ -51,6 +55,7 @@ export function OwnerAccountLogin({
     }
 
     setError("");
+    setRequiresVerification(false);
     setIsBusy(true);
     try {
       const response = await fetch("/api/owner/account/login/challenge", {
@@ -59,8 +64,37 @@ export function OwnerAccountLogin({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phone: validation.phone }),
       });
-      const payload: unknown = await response.json().catch(() => null);
+      const payload = await response.json().catch(() => null) as
+        | {
+            code?: unknown;
+            error?: unknown;
+            message?: unknown;
+            data?: { code?: unknown; error?: unknown; message?: unknown } | null;
+          }
+        | null;
       if (!response.ok) {
+        // The server refuses to issue an OTP for an unverified / non-activated
+        // owner account. The error code can be at the top level (`code`) or, if
+        // an API layer wraps it, inside `data`. Also treat a 403 whose message
+        // explicitly requires verification as the same case. In all cases we
+        // show the verification guidance instead of an OTP step; no code was
+        // sent and WhatsApp was not called.
+        const nested = payload?.data ?? null;
+        const errorCode = payload?.code ?? nested?.code ?? null;
+        const errorText = [
+          payload?.error,
+          nested?.error,
+          payload?.message,
+          nested?.message,
+        ].find((value): value is string => typeof value === "string" && value.trim().length > 0) ?? "";
+        const isVerificationError =
+          errorCode === "ACCOUNT_NOT_VERIFIED" ||
+          (response.status === 403 && errorText.includes("التوثيق"));
+        if (isVerificationError) {
+          setRequiresVerification(true);
+          setError("");
+          return;
+        }
         throw new Error(ownerAccountApiError(payload, "تعذر إرسال رمز التحقق"));
       }
 
@@ -118,6 +152,7 @@ export function OwnerAccountLogin({
     setChallenge(null);
     setCode("");
     setError("");
+    setRequiresVerification(false);
   };
 
   const expiryMinutes = challenge
@@ -138,6 +173,42 @@ export function OwnerAccountLogin({
         </div>
       </div>
 
+      {requiresVerification ? (
+        <div
+          className="rounded-xl border border-[#f0d6d6] bg-[#fffafa] p-4 text-right"
+          dir="rtl"
+          role="alert"
+          data-testid="owner-account-requires-verification"
+        >
+          <div className="flex items-start gap-3">
+            <span className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-xl bg-[#fdecea] text-[#b42318]">
+              <ShieldAlert className="h-5 w-5" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 space-y-1.5">
+              <p className="font-bold leading-6 text-[#b42318]">يتطلب حسابك التوثيق</p>
+              <p className="text-sm leading-6 text-[#6f685b]">
+                يرجى إكمال توثيق حساب المالك وتفعيل الحساب حتى تتمكن من تسجيل الدخول
+                باستخدام رقم الجوال واستقبال رمز التحقق عبر واتساب.
+              </p>
+              <p className="text-sm leading-6 text-[#6f685b]">
+                يمكنك الدخول باستخدام رقم العقار وفق آلية الدخول الحالية.
+              </p>
+              {onUsePropertyLogin ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={onUsePropertyLogin}
+                  className={`mt-1 h-9 text-sm ${ownerSecondaryButtonClass}`}
+                  data-testid="button-owner-login-use-property"
+                >
+                  الدخول برقم العقار
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {!challenge ? (
         <form onSubmit={requestCode} className="space-y-4" noValidate aria-busy={isBusy}>
           <div className="space-y-2">
@@ -156,6 +227,7 @@ export function OwnerAccountLogin({
                 onChange={(event) => {
                   setPhone(event.target.value.slice(0, 20));
                   if (error) setError("");
+                  if (requiresVerification) setRequiresVerification(false);
                 }}
                 placeholder="05XXXXXXXX"
                 aria-invalid={Boolean(error)}

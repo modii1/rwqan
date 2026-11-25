@@ -936,12 +936,71 @@ export function DeployBar() {
   const syncTestMutation = useMutation({
     mutationFn: async () => {
       if (!state) throw new Error("لا توجد حالة publish جاهزة للخادم.");
+      if (!testPublishSource) {
+        throw new Error("اختر مصدر TEST (OLD أو NEW) قبل المزامنة والنشر.");
+      }
       const res = await apiRequest("POST", "/api/admin/deploy/sync/test", {
         environment: "TEST",
+        source: testPublishSource,
       });
-      return res.json() as Promise<{ result?: DeployBranchPushResult }>;
+      return res.json() as Promise<{
+        result?: DeployBranchPushResult;
+        design?: "OLD" | "NEW";
+        branch?: string;
+        publish?: { kind?: string; reason?: string } | null;
+      }>;
     },
-    onSuccess: (data) => presentSyncResult("TEST", data.result ?? null),
+    onSuccess: (data) => {
+      // The server dispatches TEST only after a successful push.
+      presentSyncResult("TEST", data.result ?? null);
+      if (data.publish) {
+        const accepted = data.publish.kind === "accepted";
+        toast({
+          title: accepted ? "تم إرسال نشر TEST" : "لم يُرسل نشر TEST",
+          description: accepted
+            ? `المصدر ${data.design ?? ""} — الفرع ${data.branch ?? ""} — سيبدأ الـRollout من GitHub.`
+            : data.publish.reason ?? "لم يُقبل طلب النشر.",
+          variant: accepted ? "default" : "destructive",
+        });
+      }
+      void loadTestSources();
+    },
+    onError: (error) => presentSyncFailure("TEST", error),
+  });
+
+  // Publish-only retry for the branch that was JUST synced. This is what makes
+  // a push-success/deploy-failure recoverable without creating another commit
+  // and without falling back to main for OLD.
+  const retryTestPublishMutation = useMutation({
+    mutationFn: async () => {
+      const result = syncTestMutation.data?.result;
+      const design = syncTestMutation.data?.design ?? testPublishSource;
+      const sha = (result?.pushedSha ?? result?.commitSha ?? "").toLowerCase();
+      if (!design || !sha) {
+        throw new Error("لا توجد مزامنة TEST ناجحة لإعادة نشرها — شغّل المزامنة أولًا.");
+      }
+      const res = await apiRequest("POST", "/api/admin/deploy/sync/test", {
+        environment: "TEST",
+        source: design,
+        retryPublish: true,
+        expectedSha: sha,
+      });
+      return res.json() as Promise<{
+        publish?: { kind?: string; reason?: string } | null;
+        design?: "OLD" | "NEW";
+        branch?: string;
+      }>;
+    },
+    onSuccess: (data) => {
+      const accepted = data.publish?.kind === "accepted";
+      toast({
+        title: accepted ? "تم إرسال إعادة نشر TEST" : "لم يُقبل إعادة النشر",
+        description: accepted
+          ? `المصدر ${data.design ?? ""} — الفرع ${data.branch ?? ""} — من نفس SHA المزامنة.`
+          : data.publish?.reason ?? "لم يُقبل طلب النشر.",
+        variant: accepted ? "default" : "destructive",
+      });
+    },
     onError: (error) => presentSyncFailure("TEST", error),
   });
 
@@ -1128,16 +1187,37 @@ export function DeployBar() {
         ? "https://rwqan--rwqan-757.europe-west4.hosted.app/"
         : "https://rwqan-backend--rwqan-757.europe-west4.hosted.app/");
     if (targetEnv === "LIVE") {
+      // Design-aware LIVE: pass the selected design + approved SHA. Without a
+      // selection, keep the legacy path (deploy main tip) exactly as before.
+      const liveSource = testPublishSource;
+      const liveExpected = testExpectedSha;
+      if (liveSource && !liveExpected) {
+        toast({
+          title: "SHA التصميم غير جاهز",
+          description: "انتظر قراءة SHA من GitHub للمصدر المختار قبل نشر LIVE.",
+          variant: "destructive",
+        });
+        return;
+      }
+      const designLine = liveSource
+        ? `\nالتصميم: ${liveSource} — الفرع ${testSources?.sources[liveSource]?.branch ?? "?"}\nSHA: ${liveExpected}`
+        : "\nالتصميم: OLD (المسار القديم main)";
       const confirmed = window.confirm(
         "هل تريد تحديث الموقع الرسمي بآخر نسخة موجودة على فرعه؟\n\n" +
           `رابط الاستضافة: ${domain}\n` +
           "الموقع الرسمي: https://rwqan.sa\n" +
-          `متابعة تقدّم التحديث: ${GH_LIVE_ACTIONS_URL}\n\n` +
-          "التحديث يبدأ من GitHub تلقائيًا، وهو لا يمس بيئة التجربة إطلاقًا.\n" +
+          `متابعة تقدّم التحديث: ${GH_LIVE_ACTIONS_URL}\n` +
+          designLine +
+          "\n\nالتحديث يبدأ من GitHub تلقائيًا، وهو لا يمس بيئة التجربة إطلاقًا.\n" +
           "الموافقة هنا طلب بدء التحديث فقط — اكتمال التحديث يظهر في صفحة المتابعة أعلاه.",
       );
       if (!confirmed) return;
-      publishMutation.mutate({ environment: "LIVE", approval: true });
+      publishMutation.mutate({
+        environment: "LIVE",
+        approval: true,
+        source: liveSource,
+        expectedSha: liveExpected,
+      });
       return;
     }
     // TEST requires an explicit source + the exact remote SHA approved by the
@@ -1248,7 +1328,10 @@ export function DeployBar() {
       );
       syncTestMutation.mutate();
     } else {
-      livePreflightMutation.mutate();
+      // LIVE is a design deploy (OLD/main or NEW/test branch), never a local
+      // TEST→LIVE file merge. This keeps a dirty OLD/main worktree from
+      // blocking NEW+LIVE and avoids the legacy conflict preflight entirely.
+      startPublish("LIVE");
     }
   };
 
@@ -1577,8 +1660,16 @@ export function DeployBar() {
                   variant="outline"
                   className="h-7 shrink-0 px-2 text-xs"
                   onClick={handleCloudSync}
-                  disabled={syncPending}
-                  aria-label="مزامنة التحديثات"
+                  disabled={
+                    syncPending ||
+                    (state?.environment === "TEST" &&
+                      (!testPublishSource || testSourcesLoading))
+                  }
+                  aria-label={
+                    state?.environment === "TEST"
+                      ? "مزامنة ونشر إلى TEST"
+                      : "مزامنة التحديثات"
+                  }
                   data-testid="deploy-bar-upload-test"
                 >
                   {syncPending ? (
@@ -1589,12 +1680,16 @@ export function DeployBar() {
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom" className="text-xs">
-                مزامنة التحديثات
+                {state?.environment === "TEST"
+                  ? "مزامنة المصدر المختار (OLD/NEW) ثم نشر TEST مرة واحدة"
+                  : "مزامنة التحديثات"}
               </TooltipContent>
             </Tooltip>
           </TooltipProvider>
-          {/* TEST source selection: OLD or NEW — explicit, never inferred from LOCAL.
-              The SHA is resolved by the server from GitHub for the selected source. */}
+          {/* Publish DESIGN selection: OLD or NEW — explicit, never inferred
+              from LOCAL. It applies to BOTH the TEST sync/publish and the LIVE
+              publish; the environment is chosen separately. The SHA is resolved
+              by the server from GitHub for the selected design. */}
           <div className="flex flex-col items-start gap-0.5">
             <div className="flex items-center gap-1">
               <Button
@@ -1604,7 +1699,7 @@ export function DeployBar() {
                 onClick={() => void selectTestSource("OLD")}
                 disabled={publishMutation.isPending || testSourcesLoading}
                 aria-pressed={testPublishSource === "OLD"}
-                title={`النشر إلى TEST من التصميم القديم (main)${testSources?.sources.OLD.sha ? ` — ${testSources.sources.OLD.sha}` : ""}`}
+                title={`تصميم OLD (main) — لمزامنة TEST ونشر LIVE${testSources?.sources.OLD.sha ? ` — ${testSources.sources.OLD.sha}` : ""}`}
               >
                 OLD
               </Button>
@@ -1615,7 +1710,7 @@ export function DeployBar() {
                 onClick={() => void selectTestSource("NEW")}
                 disabled={publishMutation.isPending || testSourcesLoading}
                 aria-pressed={testPublishSource === "NEW"}
-                title={`النشر إلى TEST من التصميم الجديد 2027 (test/unified-gateway-ui-only)${testSources?.sources.NEW.sha ? ` — ${testSources.sources.NEW.sha}` : ""}`}
+                title={`تصميم NEW (test/unified-gateway-ui-only) — لمزامنة TEST ونشر LIVE${testSources?.sources.NEW.sha ? ` — ${testSources.sources.NEW.sha}` : ""}`}
               >
                 NEW
               </Button>
@@ -1639,16 +1734,19 @@ export function DeployBar() {
             size="sm"
             variant="default"
             className="h-7 shrink-0 px-2 text-xs"
-            onClick={() => startPublish("TEST")}
+            onClick={() => retryTestPublishMutation.mutate()}
             disabled={
-              publishMutation.isPending ||
-              testSourcesLoading ||
-              !testPublishSource ||
-              !testExpectedSha
+              retryTestPublishMutation.isPending ||
+              !(syncTestMutation.data?.result?.pushedSha ?? syncTestMutation.data?.result?.commitSha)
             }
+            title="إعادة نشر TEST من نفس الفرع وSHA الذي تمت مزامنته للتو"
             data-testid="deploy-bar-publish-test"
           >
-            نشر نسخة التجربة
+            {retryTestPublishMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              "إعادة نشر TEST"
+            )}
           </Button>
           <Button
             size="sm"

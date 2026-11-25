@@ -10,6 +10,11 @@
 
 export type TestPublishSource = "OLD" | "NEW";
 
+/**
+ * OLD code lives on main. OLD→TEST must never push main, so the integrated
+ * TEST flow mirrors OLD's working-tree changes into this dedicated branch.
+ */
+export const TEST_PUBLISH_OLD_DESIGN_BRANCH = "test/old-design" as const;
 export const TEST_PUBLISH_OLD_BRANCH = "main" as const;
 export const TEST_PUBLISH_NEW_BRANCH = "test/unified-gateway-ui-only" as const;
 
@@ -19,4 +24,15 @@ export const TEST_PUBLISH_APPROVED_OLD_SHA =
 
 export function testPublishBranch(source: TestPublishSource): string {
   return source === "OLD" ? TEST_PUBLISH_OLD_BRANCH : TEST_PUBLISH_NEW_BRANCH;
+}
+
+/**
+ * Design-first branch mapping for the integrated TEST flow:
+ *   OLD → test/old-design (never main, so LIVE source is untouched)
+ *   NEW → test/unified-gateway-ui-only
+ */
+export function testDesignBranch(source: TestPublishSource): string {
+  return source === "OLD"
+    ? TEST_PUBLISH_OLD_DESIGN_BRANCH
+    : TEST_PUBLISH_NEW_BRANCH;
 }

@@ -1220,6 +1220,29 @@ test("TEST sync commits only meaningful changes and verifies the push", async ()
   }
 });
 
+test("TEST sync passes the fallback Git name with a space as one argv value", async () => {
+  const env = makeSyncEnv({
+    testStatus: " M src/a.ts",
+  });
+  try {
+    const result = await runTestAutoSync({
+      workspace: env.testWorkspace,
+      dependencies: env.deps,
+    });
+    assert.equal(result.ok, true);
+    const commitCall = env.calls.commit[0];
+    assert.ok(commitCall, "expected a git commit call");
+    const configIndex = commitCall.indexOf("-c");
+    assert.ok(configIndex >= 0);
+    assert.equal(commitCall[configIndex + 1], "user.name=RWQAN Deploy");
+    // The name must never be split into `RWQAN` + `Deploy` arguments.
+    assert.equal(commitCall.includes("Deploy"), false);
+    assert.equal(commitCall.includes("RWQAN"), false);
+  } finally {
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
 test("TEST sync reports no updates when nothing changed", async () => {
   const env = makeSyncEnv({ testStatus: "" });
   try {

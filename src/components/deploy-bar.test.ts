@@ -154,7 +154,7 @@ test("TEST and LIVE publish buttons are independent, with a real status chip", (
   // Two separate buttons, one per environment, with plain Arabic labels.
   assert.match(source, /data-testid="deploy-bar-publish-test"/);
   assert.match(source, /data-testid="deploy-bar-publish-live"/);
-  assert.match(source, /نشر نسخة التجربة/);
+  assert.match(source, /إعادة نشر TEST/);
   assert.match(source, /نشر الموقع الرسمي/);
   // Each environment points at ITS OWN GitHub workflow — never crossed.
   assert.match(source, /actions\/workflows\/deploy-test\.yml/);
@@ -290,4 +290,26 @@ test("global CSS offsets the layout only while the deploy bar is active", () => 
   assert.match(css, /html\.rwqan-deploy-active/);
   assert.match(css, /--rwqan-deploy-bar-height/);
   assert.match(css, /html\.rwqan-deploy-active body\s*\{[\s\S]*padding-top/);
+});
+
+test("TEST sync and LIVE publish send the selected OLD/NEW design explicitly", () => {
+  const source = read("./deploy-bar.tsx");
+  assert.match(source, /"\/api\/admin\/deploy\/sync\/test"/);
+  assert.match(source, /if \(!testPublishSource\)/);
+  assert.match(source, /source: testPublishSource/);
+  assert.match(source, /const liveSource = testPublishSource/);
+  assert.match(source, /source: liveSource/);
+  assert.match(source, /expectedSha: liveExpected/);
+  assert.match(source, /retryTestPublishMutation/);
+  assert.match(source, /retryPublish: true/);
+  assert.match(source, /expectedSha: sha/);
+  assert.doesNotMatch(source, /testPublishSource !== "NEW"/);
+});
+
+test("LIVE uses design-aware source/SHA and never the legacy local preflight", () => {
+  const source = read("./deploy-bar.tsx");
+  assert.match(source, /startPublish\("LIVE"\)/);
+  assert.doesNotMatch(source, /livePreflightMutation\.mutate\(\)/);
+  assert.match(source, /source: liveSource/);
+  assert.match(source, /expectedSha: liveExpected/);
 });

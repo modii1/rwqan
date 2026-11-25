@@ -117,6 +117,33 @@ async function currentBranchOf(
   return deps.run(["rev-parse", "--abbrev-ref", "HEAD"], worktreePath);
 }
 
+/**
+ * Resolve an EXISTING worktree by branch without creating or switching anything.
+ * Used to bind an explicit deploy source (OLD=main, NEW=test/unified-gateway-ui-only)
+ * to its real working tree, regardless of which server/worktree is running.
+ */
+export async function resolveExistingWorktreeForBranch(
+  repoRoot: string,
+  branch: string,
+  dependencies?: DeployWorkspaceDependencies
+): Promise<string | null> {
+  const deps = dependencies ?? DEFAULT_DEPENDENCIES;
+  const worktrees = parseWorktreeList(
+    await deps.run(["worktree", "list", "--porcelain"], path.resolve(repoRoot))
+  );
+  const match = worktrees.find(
+    (entry) => entry.branch === `refs/heads/${branch}`
+  );
+  if (!match) return null;
+  const actualBranch = await currentBranchOf(match.path, deps);
+  if (actualBranch !== branch) {
+    throw new Error(
+      `Worktree ${match.path} is on ${actualBranch}, expected ${branch}.`
+    );
+  }
+  return path.resolve(match.path);
+}
+
 function workspaceInfo(
   environment: DeployEnvironment,
   branch: string,

@@ -84,6 +84,14 @@ export interface GhLiveWorkflowDispatchRequest {
   cwd: string;
 }
 
+/** Design-aware LIVE dispatch: explicit source + approved SHA. */
+export interface GhLiveDesignDispatchRequest {
+  commit: string;
+  cwd: string;
+  source: "OLD" | "NEW";
+  expectedSha: string;
+}
+
 /**
  * Accepted-dispatch descriptor embedded in `DeployPublishOutcome.ghDispatch`.
  * It marks a REQUEST sent to GitHub — never a completed deploy.
@@ -774,14 +782,21 @@ export async function dispatchTestDeployWorkflow(
       reason: "إعداد GitHub المطلوب غير متوفر: قيمة اسم remote غير صالحة.",
     };
   }
-  // HARD SEPARATION: TEST can only be dispatched on main (OLD) or
-  // test/unified-gateway-ui-only (NEW). Any other branch — including master or
-  // any feature branch — is refused, even through a branch override.
-  if (config.branch !== "main" && config.branch !== "test/unified-gateway-ui-only") {
+  // HARD SEPARATION: TEST can only be dispatched on the approved TEST refs:
+  //   main                        → OLD (legacy, pinned SHA)
+  //   test/old-design             → OLD (design-first; main is never pushed)
+  //   test/unified-gateway-ui-only → NEW
+  // Any other branch — including master or any feature branch — is refused.
+  const allowedTestBranches = [
+    "main",
+    "test/old-design",
+    "test/unified-gateway-ui-only",
+  ] as const;
+  if (!allowedTestBranches.includes(config.branch as (typeof allowedTestBranches)[number])) {
     return {
       kind: "blocked",
       stage: "target",
-      reason: "الفرع المطلوب غير مصرح به للنشر إلى TEST. الفروع المصرح بها: main أو test/unified-gateway-ui-only فقط.",
+      reason: "الفرع المطلوب غير مصرح به للنشر إلى TEST. الفروع المصرح بها: main أو test/old-design أو test/unified-gateway-ui-only فقط.",
     };
   }
   // The requested source must match the requested branch. This is enforced
@@ -791,6 +806,13 @@ export async function dispatchTestDeployWorkflow(
       kind: "blocked",
       stage: "target",
       reason: "الفرع main مخصص لمصدر OLD فقط — رُفض الطلب.",
+    };
+  }
+  if (config.branch === "test/old-design" && request.source !== "OLD") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع test/old-design مخصص لمصدر OLD فقط — رُفض الطلب.",
     };
   }
   if (
@@ -1022,6 +1044,129 @@ export async function dispatchLiveDeployWorkflow(
       " سيُنشأ الـRollout من آخر نسخة موجودة على الفرع البعيد ويُدار من GitHub Actions — هذا الطلب لا يثبت نجاح النشر نفسه.",
     remoteTip,
     fetchImpl,
+  );
+}
+
+/**
+ * Design-aware LIVE dispatch: deploy the selected design from its own branch,
+ * with an exact approved SHA. The workflow file is also dispatched on that
+ * branch, so the repo must carry the design-aware deploy-live.yml on both
+ * main (OLD) and test/unified-gateway-ui-only (NEW).
+ */
+export async function dispatchLiveDesignDeployWorkflow(
+  request: GhLiveDesignDispatchRequest,
+  environment: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  readTipImpl: typeof readRemoteBranchHead = readRemoteBranchHead,
+): Promise<GhWorkflowDispatchResult> {
+  const branch =
+    request.source === "OLD" ? DEPLOY_GH_LIVE_BRANCH : DEPLOY_GH_TEST_BRANCH;
+  const config: ResolvedGhEnvConfig = {
+    repository: DEPLOY_GH_LIVE_REPOSITORY,
+    branch,
+    workflowFile: DEPLOY_GH_LIVE_WORKFLOW_FILE,
+    remoteName: DEPLOY_GH_LIVE_REMOTE_NAME,
+  };
+
+  if (!GH_SANE_REPOSITORY_PATTERN.test(config.repository)) {
+    return { kind: "blocked", stage: "target", reason: "إعداد GitHub المطلوب غير متوفر: قيمة المستودع غير صالحة." };
+  }
+  if (!GH_SANE_BRANCH_PATTERN.test(branch) || branch.includes("..")) {
+    return { kind: "blocked", stage: "target", reason: "إعداد GitHub المطلوب غير متوفر: قيمة الفرع غير صالحة." };
+  }
+  if (!GH_SANE_WORKFLOW_PATTERN.test(config.workflowFile)) {
+    return { kind: "blocked", stage: "target", reason: "إعداد GitHub المطلوب غير متوفر: قيمة workflow غير صالحة." };
+  }
+  if (branch !== DEPLOY_GH_LIVE_BRANCH && branch !== DEPLOY_GH_TEST_BRANCH) {
+    return { kind: "blocked", stage: "target", reason: "الوجهة المطلوبة ليست ضمن مسارات LIVE." };
+  }
+  if (branch === DEPLOY_GH_LIVE_BRANCH && request.source !== "OLD") {
+    return { kind: "blocked", stage: "target", reason: "الفرع main مخصص لمصدر OLD فقط — رُفض الطلب." };
+  }
+  if (branch === DEPLOY_GH_TEST_BRANCH && request.source !== "NEW") {
+    return { kind: "blocked", stage: "target", reason: "الفرع test/unified-gateway-ui-only مخصص لمصدر NEW فقط — رُفض الطلب." };
+  }
+
+  const expectedSha = request.expectedSha.toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason: "SHA المعتمد غير صالح — يجب أن يكون SHA كاملًا (40 حرفًا).",
+    };
+  }
+
+  const token = environment[DEPLOY_GH_TOKEN_ENV_KEY]?.trim() ?? "";
+  if (!token) {
+    return {
+      kind: "blocked",
+      stage: "auth",
+      reason:
+        "إعداد GitHub المطلوب غير مكتمل: لا يوجد رمز GitHub (" +
+        DEPLOY_GH_TOKEN_ENV_KEY +
+        ") في بيئة الخادم. لا يمكن استدعاء GitHub API.",
+    };
+  }
+
+  const tip = await readTipImpl({
+    cwd: request.cwd,
+    remoteName: config.remoteName,
+    branch,
+  });
+  let remoteTip = tip.tip;
+  if (!remoteTip) {
+    const apiTip = await readRemoteTipViaApi(
+      { repository: config.repository, branch, token },
+      fetchImpl,
+    );
+    if (!apiTip.tip) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `تعذّر قراءة رأس الفرع ${branch} من GitHub — لا يمكن التحقق من SHA.`,
+      };
+    }
+    remoteTip = apiTip.tip;
+  }
+  if (remoteTip !== expectedSha) {
+    // OLD/main may legitimately carry a newer workflow commit; the approved app
+    // SHA must still be part of main's history. NEW requires exact equality.
+    if (branch !== DEPLOY_GH_LIVE_BRANCH) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `رأس الفرع ${branch} ليس هو SHA المعتمد (${remoteTip.slice(0, 7)} ≠ ${expectedSha.slice(0, 7)}).`,
+      };
+    }
+    const ancestry = await compareAncestryViaApi(
+      { repository: config.repository, ancestor: expectedSha, descendant: remoteTip, token },
+      fetchImpl,
+    );
+    if (ancestry !== true) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `SHA المعتمد ${expectedSha.slice(0, 7)} ليس جزءًا من تاريخ ${branch}.`,
+      };
+    }
+  }
+
+  const runningNow = await fetchLatestRunState("LIVE", config, token, fetchImpl);
+  if (runningNow.state === "running") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: `توجد عملية نشر LIVE قيد التشغيل على ${branch} — انتظر انتهاءها.`,
+    };
+  }
+
+  return postDispatch(
+    config,
+    token,
+    `تم إرسال طلب النشر الرسمي (${request.source}) إلى ${branch} عند SHA ${expectedSha.slice(0, 7)}.`,
+    expectedSha,
+    fetchImpl,
+    { source: request.source, expected_sha: expectedSha },
   );
 }
 

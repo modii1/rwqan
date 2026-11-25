@@ -50,6 +50,42 @@ test("adding a property requires an explicit confirmation of the exact target nu
   assert.match(accountManagerSource, /CHALLENGE_CONTEXT_INVALID/);
 });
 
+test("the phone login shows the verification guidance for ACCOUNT_NOT_VERIFIED instead of a generic error", () => {
+  assert.match(accountLoginSource, /ACCOUNT_NOT_VERIFIED/);
+  assert.match(accountLoginSource, /owner-account-requires-verification/);
+  assert.match(accountLoginSource, /يتطلب حسابك التوثيق/);
+  assert.match(accountLoginSource, /يمكنك الدخول باستخدام رقم العقار/);
+  assert.match(accountLoginSource, /onUsePropertyLogin/);
+  assert.match(accountLoginSource, /button-owner-login-use-property/);
+});
+
+test("the account login sends unverified owners to the legacy property login tab", () => {
+  assert.match(
+    ownerLoginSource,
+    /onUsePropertyLogin=\{\(\) => setOwnerLoginMethod\("legacy"\)\}/,
+  );
+});
+
+test("the owner account manager shows the verification reminder and keeps verified add-property behavior", () => {
+  assert.match(accountManagerSource, /owner-account-verification-reminder/);
+  assert.match(accountManagerSource, /مطلوب توثيق حسابك/);
+  assert.match(accountManagerSource, /إكمال التوثيق الآن/);
+  assert.match(accountManagerSource, /ليس الآن/);
+  assert.match(accountManagerSource, /button-owner-account-verify-now/);
+  assert.match(accountManagerSource, /button-owner-account-remind-later/);
+  assert.match(
+    accountManagerSource,
+    /if \(isUnverified\) setCardOpen\(\(prev\) => !prev\);\s*else setOpen\(true\);/,
+  );
+});
+
+test("closing the owner account dialog resets in-progress fields", () => {
+  assert.match(
+    accountManagerSource,
+    /if \(open\) return;[\s\S]*?setPropertyNumber\(""\);[\s\S]*?setCode\(""\);[\s\S]*?setChallenge\(null\);/,
+  );
+});
+
 test("the owner account dialog is constrained to the mobile viewport and has accessible controls", () => {
   assert.match(accountManagerSource, /max-h-\[calc\(100svh-1\.5rem\)\]/);
   assert.match(accountManagerSource, /w-\[calc\(100%-1\.5rem\)\]/);

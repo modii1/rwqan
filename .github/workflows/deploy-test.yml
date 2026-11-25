@@ -64,9 +64,12 @@ jobs:
   deploy-test:
     name: App Hosting TEST rollout
     runs-on: ubuntu-latest
-    # Hard guard: only main (OLD) and test/unified-gateway-ui-only (NEW) may run.
-    # Any other branch (including any LIVE-related ref) aborts immediately.
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
+    # Hard guard: only the approved TEST refs may run:
+    #   main               → OLD (legacy, approved pinned SHA)
+    #   test/old-design    → OLD (design-first TEST branch; main is never pushed)
+    #   test/unified-gateway-ui-only → NEW
+    # Any other branch (including any LIVE-only ref) aborts immediately.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/old-design' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
 
     steps:
       - name: Check WIF configuration
@@ -85,8 +88,8 @@ jobs:
       - name: Validate source/branch/SHA match
         id: validate
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ inputs.source }}" != "OLD" ]; then
-            echo "::error::المصدر OLD يتطلب الفرع main، لكن عمليات الإرسال جرت على الفرع ${{ github.ref }}"
+          if { [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/test/old-design" ]; } && [ "${{ inputs.source }}" != "OLD" ]; then
+            echo "::error::المصدر OLD يتطلب الفرع main أو test/old-design، لكن عمليات الإرسال جرت على الفرع ${{ github.ref }}"
             exit 1
           fi
           if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "${{ inputs.source }}" != "NEW" ]; then
@@ -97,10 +100,11 @@ jobs:
             echo "::error::expected_sha يجب أن يكون SHA كاملًا (40 خانة سداسية)."
             exit 1
           fi
-          # OLD is pinned to the approved APPLICATION commit. The dispatched
-          # commit (github.sha) may be NEWER because it also contains this
-          # workflow file; that is expected and is verified by ancestry below.
-          if [ "${{ inputs.source }}" = "OLD" ] && [ "${{ inputs.expected_sha }}" != "15c60767c49b812f6f35e8c29245651cbd4fe3dd" ]; then
+          # LEGACY main path: OLD stays pinned to the approved application commit.
+          # The design-first TEST branch (test/old-design) is approved per-sync by
+          # the server (the exact pushed SHA); it is validated by ancestry below,
+          # so a non-approved commit that is not part of the dispatched ref fails.
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ inputs.source }}" = "OLD" ] && [ "${{ inputs.expected_sha }}" != "15c60767c49b812f6f35e8c29245651cbd4fe3dd" ]; then
             echo "::error::OLD expected_sha يجب أن يساوي SHA التطبيق المعتمد 15c60767c49b812f6f35e8c29245651cbd4fe3dd."
             exit 1
           fi

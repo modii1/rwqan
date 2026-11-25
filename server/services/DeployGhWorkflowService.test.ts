@@ -4,10 +4,12 @@ import { TEST_PUBLISH_APPROVED_OLD_SHA } from "../config/testPublishSources";
 import {
   dispatchTestDeployWorkflow,
   dispatchLiveDeployWorkflow,
+  dispatchLiveDesignDeployWorkflow,
   DEPLOY_GH_TOKEN_ENV_KEY,
   DEPLOY_GH_LIVE_BRANCH_ENV_KEY,
   type GhWorkflowDispatchRequest,
   type GhLiveWorkflowDispatchRequest,
+  type GhLiveDesignDispatchRequest,
   readDeployWorkflowRunStatus,
   readTestSourceSnapshot,
   resetDeployWorkflowStatusCache,
@@ -32,6 +34,32 @@ function request(
 
 function liveRequest(): GhLiveWorkflowDispatchRequest {
   return { cwd: CWD };
+}
+
+function liveDesignRequest(
+  overrides: Partial<GhLiveDesignDispatchRequest> = {},
+): GhLiveDesignDispatchRequest {
+  return {
+    commit: COMMIT,
+    cwd: CWD,
+    source: "OLD",
+    expectedSha: COMMIT,
+    ...overrides,
+  };
+}
+
+function liveDispatchFetch(calls: Array<{ url: string; body: unknown }>) {
+  return async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = String(url);
+    calls.push({
+      url: u,
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+    });
+    if (u.includes("/runs")) {
+      return { status: 200, json: async () => ({ workflow_runs: [] }) } as Response;
+    }
+    return { status: 204 } as Response;
+  };
 }
 
 /** fetchImpl that must NEVER be reached (used for fail-closed paths). */
@@ -709,6 +737,93 @@ function runStateFetch(
     } as Response;
   };
 }
+
+test("LIVE design dispatch OLD targets main with exact source/SHA inputs", async () => {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const result = await dispatchLiveDesignDeployWorkflow(
+    liveDesignRequest({ source: "OLD", expectedSha: COMMIT }),
+    { [DEPLOY_GH_TOKEN_ENV_KEY]: TOKEN },
+    liveDispatchFetch(calls),
+    async () => ({ tip: COMMIT }),
+  );
+  assert.equal(result.kind, "accepted");
+  assert.equal(result.kind === "accepted" ? result.branch : null, "main");
+  const dispatchCall = calls.find((call) => call.url.includes("/dispatches"));
+  assert.ok(dispatchCall);
+  assert.deepEqual(dispatchCall?.body, {
+    ref: "main",
+    inputs: { source: "OLD", expected_sha: COMMIT },
+  });
+});
+
+test("LIVE design dispatch NEW targets the NEW branch with exact source/SHA inputs", async () => {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const result = await dispatchLiveDesignDeployWorkflow(
+    liveDesignRequest({ source: "NEW", expectedSha: COMMIT }),
+    { [DEPLOY_GH_TOKEN_ENV_KEY]: TOKEN },
+    liveDispatchFetch(calls),
+    async () => ({ tip: COMMIT }),
+  );
+  assert.equal(result.kind, "accepted");
+  assert.equal(
+    result.kind === "accepted" ? result.branch : null,
+    "test/unified-gateway-ui-only",
+  );
+  const dispatchCall = calls.find((call) => call.url.includes("/dispatches"));
+  assert.ok(dispatchCall);
+  assert.deepEqual(dispatchCall?.body, {
+    ref: "test/unified-gateway-ui-only",
+    inputs: { source: "NEW", expected_sha: COMMIT },
+  });
+});
+
+test("LIVE design dispatch refuses a SHA that is not the NEW branch tip", async () => {
+  const result = await dispatchLiveDesignDeployWorkflow(
+    liveDesignRequest({ source: "NEW", expectedSha: COMMIT }),
+    { [DEPLOY_GH_TOKEN_ENV_KEY]: TOKEN },
+    fetchThatMustNotRun,
+    async () => ({ tip: OTHER_COMMIT }),
+  );
+  assert.equal(result.kind, "blocked");
+  assert.equal(result.kind === "blocked" ? result.stage : null, "source");
+});
+
+test("TEST dispatch refuses source NEW on the OLD design branch", async () => {
+  const result = await dispatchTestDeployWorkflow(
+    request({ branch: "test/old-design", source: "NEW", expectedSha: COMMIT }),
+    { [DEPLOY_GH_TOKEN_ENV_KEY]: TOKEN },
+    fetchThatMustNotRun,
+    () => {
+      throw new Error("readTip must not be called");
+    },
+  );
+  assert.equal(result.kind, "blocked");
+  assert.equal(result.kind === "blocked" ? result.stage : null, "target");
+});
+
+test("TEST dispatch permits the dedicated OLD design branch with source OLD", async () => {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const result = await dispatchTestDeployWorkflow(
+    request({ branch: "test/old-design", source: "OLD", expectedSha: COMMIT }),
+    { [DEPLOY_GH_TOKEN_ENV_KEY]: TOKEN },
+    async (url, init) => {
+      const u = String(url);
+      calls.push({ url: u, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (u.includes("/runs")) {
+        return { status: 200, json: async () => ({ workflow_runs: [] }) } as Response;
+      }
+      return { status: 204 } as Response;
+    },
+    async () => ({ tip: COMMIT }),
+  );
+  assert.equal(result.kind, "accepted");
+  const dispatchCall = calls.find((call) => call.url.includes("/dispatches"));
+  assert.ok(dispatchCall);
+  assert.deepEqual(dispatchCall?.body, {
+    ref: "test/old-design",
+    inputs: { source: "OLD", expected_sha: COMMIT },
+  });
+});
 
 test("a green run is only 'verified' when the rollout step itself succeeded", async () => {
   const ok = await readDeployWorkflowRunStatus(

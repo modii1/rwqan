@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   parseWorktreeList,
   resolveDeployWorkspace,
+  resolveExistingWorktreeForBranch,
 } from "./DeployWorkspace";
 import { runBranchUploadPreview } from "./DeployGitPushService";
 
@@ -58,6 +59,28 @@ test("parseWorktreeList parses porcelain path and branch entries", () => {
   assert.equal(parsed[1].path, "C:/repo-live");
   assert.equal(parsed[1].branch, "refs/heads/main");
 });
+
+test(
+  "explicit source resolution finds main and NEW worktrees without switching",
+  { skip: !GIT_AVAILABLE },
+  async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "rwqan-source-worktree-"));
+    const oldPath = path.join(root, "repo-old");
+    try {
+      const repo = initRepo(root, true);
+      git(repo, "worktree", "add", "-q", oldPath, "main");
+      const oldSource = await resolveExistingWorktreeForBranch(repo, "main");
+      const newSource = await resolveExistingWorktreeForBranch(
+        repo,
+        "test/unified-gateway-ui-only",
+      );
+      assert.equal(oldSource, oldPath);
+      assert.equal(newSource, repo);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+);
 
 test(
   "LIVE uses a separate main worktree and never sees dirty TEST changes",

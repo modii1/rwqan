@@ -1,0 +1,160 @@
+name: Deploy LIVE Rollout
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "LIVE design source: OLD (main) or NEW (test/unified-gateway-ui-only). Defaults to OLD (legacy)."
+        required: false
+        default: "OLD"
+        type: choice
+        options:
+          - OLD
+          - NEW
+      expected_sha:
+        description: "Full 40-hex approved application SHA. Leave EMPTY for the legacy path (deploy the dispatched tip)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-live
+  cancel-in-progress: false
+
+jobs:
+  deploy-live:
+    name: App Hosting LIVE rollout
+    runs-on: ubuntu-latest
+    # Production protection: when the repository defines a `live` environment
+    # with required reviewers, this job waits for that approval. It does NOT
+    # replace the ref/SHA guards below.
+    environment: live
+    # Hard guard: LIVE accepts ONLY the two approved design refs.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
+
+    steps:
+      - name: Resolve approved target
+        id: approval
+        run: |
+          set -euo pipefail
+          SOURCE="${{ inputs.source }}"
+          EXPECTED="${{ inputs.expected_sha }}"
+          if [ -z "$SOURCE" ]; then SOURCE="OLD"; fi
+          if [ -z "$EXPECTED" ]; then
+            # LEGACY path (no inputs): only main may deploy, and the rollout
+            # uses the dispatched tip exactly as before.
+            if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+              echo "::error::legacy LIVE deploy must run on main only."
+              exit 1
+            fi
+            if [ "$SOURCE" != "OLD" ]; then
+              echo "::error::legacy LIVE deploy only supports OLD/main."
+              exit 1
+            fi
+            echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            echo "design_verified=false" >> "$GITHUB_OUTPUT"
+            echo "=== LEGACY LIVE: deploying ${{ github.sha }} from ${{ github.ref }} ==="
+            exit 0
+          fi
+          if ! echo "$EXPECTED" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::expected_sha must be a full 40-hex commit SHA."
+            exit 1
+          fi
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SOURCE" != "OLD" ]; then
+            echo "::error::main is the OLD design only."
+            exit 1
+          fi
+          if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
+            echo "::error::test/unified-gateway-ui-only is the NEW design only."
+            exit 1
+          fi
+          echo "commit=$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "design_verified=true" >> "$GITHUB_OUTPUT"
+          echo "=== DESIGN LIVE: $SOURCE from ${{ github.ref }} at $EXPECTED ==="
+
+      - name: Check WIF configuration
+        id: auth
+        env:
+          HAS_WIF_PROVIDER: ${{ secrets.WIF_PROVIDER != '' }}
+          HAS_WIF_SA: ${{ secrets.WIF_SERVICE_ACCOUNT != '' }}
+        run: |
+          if [ "$HAS_WIF_PROVIDER" = "true" ] && [ "$HAS_WIF_SA" = "true" ]; then
+            echo "mode=wif" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Workload Identity Federation is not configured."
+            exit 1
+          fi
+
+      # Design-aware path: verify the approved SHA belongs to the dispatched ref
+      # with FULL history, then build exactly that SHA.
+      - name: Check out dispatched ref for ancestry verification
+        if: steps.approval.outputs.design_verified == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Verify approved SHA belongs to the dispatched ref
+        if: steps.approval.outputs.design_verified == 'true'
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "${{ inputs.expected_sha }}^{commit}" 2>/dev/null; then
+            echo "::error::expected_sha is not present in the repository: ${{ inputs.expected_sha }}"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${{ inputs.expected_sha }}" "${{ github.sha }}"; then
+            echo "::error::approved SHA is not part of the dispatched ref (expected=${{ inputs.expected_sha }}, ref tip=${{ github.sha }})."
+            exit 1
+          fi
+          echo "=== Verified ${{ inputs.expected_sha }} is part of ${{ github.ref }} ==="
+
+      - name: Check out exact approved SHA
+        if: steps.approval.outputs.design_verified == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 1
+
+      # Legacy path: check out the dispatched ref exactly as before.
+      - name: Check out repository (legacy)
+        if: steps.approval.outputs.design_verified != 'true'
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: steps.auth.outputs.mode == 'wif'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          project_id: rwqan-757
+
+      - name: Install Firebase CLI
+        run: |
+          npm install --global firebase-tools@15.22.3
+          firebase --version
+
+      - name: Diagnose WIF identity and project access (temporary, no secrets)
+        if: steps.auth.outputs.mode == 'wif'
+        run: |
+          echo "=== Active identity ==="
+          gcloud auth list --filter=status:ACTIVE --format="value(account)"
+          echo "=== Project ID ==="
+          gcloud config get-value project
+          echo "=== Project number ==="
+          gcloud projects describe $(gcloud config get-value project) --format="value(projectNumber)"
+          echo "=== Firebase App Hosting API status ==="
+          gcloud services list --filter="name:firebaseapphosting.googleapis.com" --format="value(name,state)" || true
+          echo "=== Service Usage roles ==="
+          gcloud projects get-iam-policy $(gcloud config get-value project) \
+            --filter="bindings.role:roles/serviceusage.serviceUsageConsumer OR bindings.role:roles/serviceusage.serviceUsageAdmin" \
+            --format="value(bindings.role,bindings.members[])" || true
+
+      - name: Create App Hosting LIVE rollout
+        run: |
+          firebase -P rwqan-757 -c firebase.json apphosting:rollouts:create rwqan \
+            --git-commit ${{ steps.approval.outputs.commit }} \
+            --force

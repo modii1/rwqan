@@ -1,13 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Building2, KeyRound, Loader2, Plus, ShieldCheck } from "lucide-react";
+import { FaWhatsapp } from "react-icons/fa";
 import { normalizePhoneDigits } from "@shared/phone";
 
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ownerPrimaryButtonClass } from "@/components/owner/owner-ui";
 import {
   Dialog,
   DialogContent,
@@ -38,6 +41,13 @@ export function OwnerAccountManager() {
   const [isPropertyConfirmed, setIsPropertyConfirmed] = useState(false);
   const [error, setError] = useState("");
   const [isBusy, setIsBusy] = useState(false);
+  const [cardOpen, setCardOpen] = useState(false);
+  const [cardPosition, setCardPosition] = useState<{ top: number; left: number } | null>(null);
+
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+
   const { data: session } = useQuery<OwnerSession>({
     queryKey: ["/api/owner/session"],
     queryFn: async () => {
@@ -53,6 +63,7 @@ export function OwnerAccountManager() {
   });
 
   const hasOwnerAccount = session?.hasOwnerAccount === true;
+  const isUnverified = !hasOwnerAccount;
   const actionLabel = hasOwnerAccount ? "إضافة عقار" : "توثيق حساب المالك";
 
   useEffect(() => {
@@ -65,11 +76,57 @@ export function OwnerAccountManager() {
     setIsBusy(false);
   }, [open]);
 
+  // Position the reminder card directly below the button with fixed
+  // positioning so parent overflow / stacking contexts never clip it.
+  useEffect(() => {
+    if (!isUnverified || !cardOpen || !buttonRef.current) {
+      setCardPosition(null);
+      return;
+    }
+    const rect = buttonRef.current.getBoundingClientRect();
+    const cardWidth = 280;
+    setCardPosition({
+      top: rect.bottom + 8,
+      left: Math.min(
+        Math.max(8, rect.left + rect.width / 2 - cardWidth / 2),
+        Math.max(8, window.innerWidth - cardWidth - 8),
+      ),
+    });
+  }, [isUnverified, cardOpen]);
+
+  const handleOutsideClick = useCallback(
+    (event: MouseEvent | TouchEvent) => {
+      if (!cardOpen) return;
+      if (wrapperRef.current && wrapperRef.current.contains(event.target as Node)) return;
+      if (cardRef.current && cardRef.current.contains(event.target as Node)) return;
+      setCardOpen(false);
+    },
+    [cardOpen],
+  );
+
+  useEffect(() => {
+    if (cardOpen) {
+      document.addEventListener("mousedown", handleOutsideClick);
+      document.addEventListener("touchstart", handleOutsideClick);
+    }
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+      document.removeEventListener("touchstart", handleOutsideClick);
+    };
+  }, [cardOpen, handleOutsideClick]);
+
+  useEffect(() => {
+    if (!session?.isLoggedIn) {
+      setCardOpen(false);
+    }
+  }, [session?.isLoggedIn]);
+
   if (!session?.isLoggedIn) return null;
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (isBusy) return;
     setOpen(nextOpen);
+    if (nextOpen) setCardOpen(false);
   };
 
   const handlePropertyNumberChange = (value: string) => {
@@ -185,6 +242,7 @@ export function OwnerAccountManager() {
         queryClient.invalidateQueries({ queryKey: ["/api/owner/properties"] }),
       ]);
       setOpen(false);
+      setCardOpen(false);
       toast({
         title: hasOwnerAccount ? "تمت إضافة العقار" : "تم توثيق حساب المالك",
         description: hasOwnerAccount
@@ -212,26 +270,116 @@ export function OwnerAccountManager() {
 
   return (
     <>
-      <Button
-        type="button"
-        variant="outline"
-        onClick={() => setOpen(true)}
-        title={actionLabel}
-        aria-label={actionLabel}
-        className="h-10 flex-none gap-1.5 border-[#d8c9a8] bg-[#fffdf8] px-2 text-[#654f1d] hover:bg-[#fbf7ee] sm:px-3"
-        data-testid="button-owner-account-manager"
-      >
-        {hasOwnerAccount ? (
+      <div ref={wrapperRef} className="inline-block">
+        <Button
+          ref={buttonRef}
+          type="button"
+          variant="outline"
+          onClick={() => {
+            // Unverified owners see the reminder first; verified owners keep
+            // the original behavior of opening the attach-property dialog.
+            if (isUnverified) setCardOpen((prev) => !prev);
+            else setOpen(true);
+          }}
+          title={actionLabel}
+          aria-label={actionLabel}
+          aria-expanded={isUnverified ? cardOpen : undefined}
+          aria-haspopup="true"
+          className={cn(
+            "h-10 flex-none gap-1.5 px-2 text-[#654f1d] transition-colors hover:bg-[#fbf7ee] sm:px-3",
+            isUnverified
+              ? "border-[#f0d6d6] bg-[#fffafa] ring-1 ring-[#f0d6d6] focus-visible:ring-2 focus-visible:ring-[#b42318]"
+              : "border-[#d8c9a8] bg-[#fffdf8]",
+            isBusy && "pointer-events-none opacity-50",
+          )}
+          data-testid="button-owner-account-manager"
+        >
           <span className="relative">
-            <Building2 className="h-4 w-4" aria-hidden="true" />
-            <Plus className="absolute -left-1.5 -top-1.5 h-3 w-3 rounded-full bg-[#fffdf8]" aria-hidden="true" />
+            {hasOwnerAccount ? (
+              <span className="relative">
+                <Building2 className="h-4 w-4" aria-hidden="true" />
+                <Plus className="absolute -left-1.5 -top-1.5 h-3 w-3 rounded-full bg-[#fffdf8]" aria-hidden="true" />
+              </span>
+            ) : (
+              <ShieldCheck className="h-4 w-4 text-[#b42318]" aria-hidden="true" />
+            )}
+            {isUnverified && (
+              <span
+                className="absolute -right-1 -top-1 h-2 w-2 animate-pulse rounded-full border-2 border-white bg-[#b42318] shadow-sm"
+                aria-hidden="true"
+              />
+            )}
           </span>
-        ) : (
-          <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-        )}
-        <span className="text-xs sm:hidden">{hasOwnerAccount ? "إضافة" : "توثيق"}</span>
-        <span className="hidden sm:inline lg:hidden xl:inline">{actionLabel}</span>
-      </Button>
+          <span className="text-xs sm:hidden">{hasOwnerAccount ? "إضافة" : "توثيق"}</span>
+          <span className="hidden sm:inline lg:hidden xl:inline">{actionLabel}</span>
+        </Button>
+      </div>
+
+      {isUnverified && cardOpen && cardPosition && (
+        <div
+          ref={cardRef}
+          className="fixed z-[100] w-[280px] rounded-xl border border-[#e6ddc9] bg-white p-4 text-right shadow-2xl shadow-black/[0.12]"
+          style={{
+            top: cardPosition.top,
+            left: cardPosition.left,
+            pointerEvents: "auto",
+          }}
+          dir="rtl"
+          role="dialog"
+          aria-label="مطلوب توثيق حسابك"
+          data-testid="owner-account-verification-reminder"
+        >
+          <div
+            className="absolute -top-2 left-[calc(50%-6px)] h-0 w-0 border-l-[6px] border-r-[6px] border-b-[6px] border-transparent border-t-[#b42318]"
+            aria-hidden="true"
+          />
+
+          <div className="flex items-start gap-2">
+            <div className="mt-0.5 inline-flex h-8 w-8 flex-none items-center justify-center rounded-xl bg-[#fdecea] text-[#b42318]">
+              <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-base font-bold leading-6 text-[#293129]">
+                مطلوب توثيق حسابك
+              </h3>
+              <p className="mt-0.5 text-xs leading-5 text-[#6f685b]">
+                للاستفادة من خدمات المنصة واستقبال أكواد التحقق عبر واتساب، يرجى
+                إكمال توثيق حسابك.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-2 flex items-center gap-1.5">
+            <FaWhatsapp className="h-4 w-4 text-[#25D366]" aria-hidden="true" />
+            <span className="text-xs font-medium text-[#128c47]">واتساب</span>
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <Button
+              type="button"
+              onClick={() => {
+                setCardOpen(false);
+                setOpen(true);
+              }}
+              disabled={isBusy}
+              className={`py-2 text-xs ${ownerPrimaryButtonClass}`}
+              data-testid="button-owner-account-verify-now"
+            >
+              إكمال التوثيق الآن
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setCardOpen(false)}
+              disabled={isBusy}
+              className="py-2 text-xs font-medium text-[#6f685b]"
+              data-testid="button-owner-account-remind-later"
+            >
+              ليس الآن
+            </Button>
+          </div>
+        </div>
+      )}
 
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent
