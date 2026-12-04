@@ -1292,7 +1292,10 @@ export function DeployBar() {
       );
       syncTestMutation.mutate();
     } else {
-      livePreflightMutation.mutate();
+      // LIVE is a design deploy (OLD/main or NEW/test branch), never a local
+      // TEST→LIVE file merge. This keeps a dirty OLD/main worktree from
+      // blocking NEW+LIVE and avoids the legacy conflict preflight entirely.
+      startPublish("LIVE");
     }
   };
 

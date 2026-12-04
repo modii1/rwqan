@@ -17,13 +17,16 @@ function harness(input: {
   oldFiles?: Record<string, string>;
   targetStatus?: string;
   ahead?: number;
+  behind?: number;
   checksOk?: boolean;
+  noStagedChanges?: boolean;
 }) {
   const oldFiles = input.oldFiles ?? {};
   const written = new Map<string, string>();
   const pushed: string[] = [];
   const ahead = input.ahead ?? 0;
-  let remoteTip = ahead > 0 ? REMOTE : HEAD;
+  const behind = input.behind ?? 0;
+  let remoteTip = ahead > 0 || behind > 0 ? REMOTE : HEAD;
 
   const deps: DeployAutoSyncDependencies = {
     run: async (args: string[], cwd: string) => {
@@ -34,7 +37,11 @@ function harness(input: {
         return cwd === OLD ? input.oldStatus ?? "" : input.targetStatus ?? "";
       }
       if (cmd === "rev-parse HEAD") return HEAD;
-      if (args[0] === "rev-list") return `${ahead}\t0`;
+      if (cmd === "diff --cached --quiet") {
+        if (input.noStagedChanges) return "";
+        throw new Error("staged changes");
+      }
+      if (args[0] === "rev-list") return `${ahead}\t${behind}`;
       if (cmd === "config --get remote.origin.url") {
         return "https://github.com/modii1/rwqan.git";
       }
@@ -119,6 +126,41 @@ test("OLD sync mirrors Working Tree changes into test/old-design and pushes", as
   );
   assert.equal(pushed.length, 1);
   assert.equal(pushed[0], WT);
+});
+
+test("repeating OLD sync after a successful push is no_changes, with no new commit or push", async () => {
+  const { deps, pushed } = harness({
+    oldStatus: " M src/feature.ts",
+    oldFiles: { "src/feature.ts": "already synced" },
+    noStagedChanges: true,
+  });
+  const result = await run(deps);
+  assert.equal(result.ok, true);
+  assert.equal(result.skipped, true);
+  assert.equal(result.pushed, false);
+  assert.equal(result.changeCount, 0);
+  assert.equal(result.branch, "test/old-design");
+  assert.equal(result.commitSha, HEAD);
+  assert.equal(result.remoteSha, HEAD);
+  assert.match(result.detail, /لا توجد تحديثات جديدة/);
+  assert.match(result.detail, /متزامنة بالفعل/);
+  assert.match(result.detail, /test\/old-design/);
+  assert.equal(pushed.length, 0);
+});
+
+test("OLD sync refuses to commit or push when the local branch is behind origin", async () => {
+  const { deps, pushed } = harness({
+    oldStatus: " M src/feature.ts",
+    oldFiles: { "src/feature.ts": "local copy" },
+    noStagedChanges: true,
+    behind: 1,
+  });
+  const result = await run(deps);
+  assert.equal(result.ok, false);
+  assert.equal(result.pushed, false);
+  assert.match(result.detail, /متأخر عن origin\/test\/old-design/);
+  assert.match(result.detail, /لم يُنشأ Commit ولم يُنفّذ Push/);
+  assert.equal(pushed.length, 0);
 });
 
 test("OLD sync pushes existing unpushed commits even without Working Tree changes", async () => {

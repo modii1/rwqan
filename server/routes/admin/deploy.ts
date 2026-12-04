@@ -547,7 +547,10 @@ export function createAdminDeployRouter(
           : "";
         result = {
           ...result,
-          detail: `لا توجد تحديثات جديدة للتصميم ${design} على الفرع ${branch}${tipLabel}.`,
+          detail:
+            design === "OLD"
+              ? `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch}${tipLabel}.`
+              : `لا توجد تحديثات جديدة للتصميم ${design} على الفرع ${branch}${tipLabel}.`,
         };
       }
 
@@ -1080,13 +1083,13 @@ export function createAdminDeployRouter(
           return;
         }
         publishSource = bodySource;
-      } else if (environment === "LIVE" && bodySource !== null) {
-        // Design-aware LIVE: require an explicit source + approved full SHA.
-        // Omitting source keeps the LEGACY LIVE path (deploy main tip).
+      } else if (environment === "LIVE") {
+        // Design-aware LIVE only. There is no silent legacy fallback to main:
+        // the selected design and its exact SHA must be explicit.
         if (bodySource !== "OLD" && bodySource !== "NEW") {
           res.status(400).json({
-            code: "DEPLOY_INVALID_SOURCE",
-            error: "قيمة مصدر النشر غير صالحة — يُسمح بـ OLD أو NEW فقط.",
+            code: "DEPLOY_SOURCE_REQUIRED",
+            error: "نشر LIVE يتطلب اختيار التصميم OLD أو NEW صراحةً — لا يوجد رجوع صامت إلى OLD.",
           });
           return;
         }
@@ -1099,15 +1102,6 @@ export function createAdminDeployRouter(
         }
         publishSource = bodySource;
         publishExpectedSha = bodyExpectedSha.toLowerCase();
-      } else if (bodySource !== null) {
-        // LIVE legacy ignores source/expectedSha; still reject nonsense.
-        if (bodySource !== "OLD" && bodySource !== "NEW") {
-          res.status(400).json({
-            code: "DEPLOY_INVALID_SOURCE",
-            error: "قيمة مصدر النشر غير صالحة — يُسمح بـ OLD أو NEW فقط.",
-          });
-          return;
-        }
       }
       const context = await readGitContext();
       const report = await collectChecks();

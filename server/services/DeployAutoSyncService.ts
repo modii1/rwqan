@@ -537,6 +537,35 @@ async function remoteShaFor(
   return raw.split("\t")[0]?.trim() || null;
 }
 
+async function hasStagedChanges(
+  cwd: string,
+  deps: DeployAutoSyncDependencies
+): Promise<boolean> {
+  // Exit 0 = nothing staged; exit 1 = staged changes. Any other failure is
+  // treated as "changes may exist" so callers still fail closed.
+  try {
+    await deps.run(["diff", "--cached", "--quiet"], cwd);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+async function commitPathsIfChanged(
+  cwd: string,
+  paths: string[],
+  message: string,
+  deps: DeployAutoSyncDependencies
+): Promise<{ sha: string; committed: boolean }> {
+  await deps.run(["add", "-A", "--", ...paths], cwd);
+  const headBefore = await deps.run(["rev-parse", "HEAD"], cwd);
+  if (!(await hasStagedChanges(cwd, deps))) {
+    return { sha: headBefore, committed: false };
+  }
+  const sha = await commitPaths(cwd, paths, message, deps);
+  return { sha, committed: true };
+}
+
 async function commitPaths(
   cwd: string,
   paths: string[],
@@ -1023,13 +1052,15 @@ export async function runOldDesignTestSync(
     }
 
     if (selected.length === 0 && aheadCount === 0) {
-      const detail = `لا توجد تغييرات في OLD ضمن ${branch} (لا تعديلات Working Tree ولا Commits غير مرفوعة).`;
+      const sha = headBefore || remoteShaBefore || "";
+      const detail = `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch}${sha ? ` عند ${sha.slice(0, 7)}` : ""}.`;
       stages.push(stage("changes", "ok", detail));
       return finalize({
         ...baseOutcome,
         ok: true,
         skipped: true,
-        remoteSha: headBefore || remoteShaBefore,
+        commitSha: sha || null,
+        remoteSha: sha || null,
         detail,
       });
     }
@@ -1067,6 +1098,8 @@ export async function runOldDesignTestSync(
     // 6) Commit (mirrored changes) + push on the dedicated branch only.
     let commitSha: string;
     let commitMessage: string | null = null;
+    let commitCreated = false;
+    let changeCount = 0;
     if (selected.length > 0) {
       const extraPaths: string[] = [];
       for (const change of selected) {
@@ -1089,17 +1122,70 @@ export async function runOldDesignTestSync(
       }
 
       const counts = buildCounts(selected);
-      commitMessage = `sync(TEST OLD): ${counts.total} ملف — ${branch}`;
-      commitSha = await commitPaths(
+      const message = `sync(TEST OLD): ${counts.total} ملف — ${branch}`;
+      const commit = await commitPathsIfChanged(
         input.worktreePath,
         [...selected.map((change) => change.path), ...extraPaths],
-        commitMessage,
+        message,
         deps
       );
-      stages.push(stage("commit", "ok", `تم إنشاء Commit ${commitSha.slice(0, 7)}.`));
+      commitSha = commit.sha;
+      commitCreated = commit.committed;
+      if (commitCreated) {
+        commitMessage = message;
+        changeCount = selected.length;
+        stages.push(stage("commit", "ok", `تم إنشاء Commit ${commitSha.slice(0, 7)}.`));
+      } else {
+        stages.push(
+          stage("commit", "skipped", "لا تغييرات staged جديدة — لم يُنشأ Commit فارغ.")
+        );
+      }
     } else {
       commitSha = headBefore;
       stages.push(stage("commit", "skipped", "لا تغييرات جديدة — رفع Commits موجودة."));
+    }
+
+    // A retry after a successful sync has no staged delta. Never create an
+    // empty commit: compare with the remote target first and fail closed if the
+    // local branch is behind (or has diverged).
+    if (!commitCreated) {
+      if (remoteShaBefore && commitSha === remoteShaBefore) {
+        const detail = `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch} عند ${commitSha.slice(0, 7)}.`;
+        stages.push(stage("verify", "ok", detail));
+        return finalize({
+          ok: true,
+          pushed: false,
+          skipped: true,
+          commitSha,
+          remoteSha: remoteShaBefore,
+          commitMessage: null,
+          commitUrl: null,
+          changeCount: 0,
+          detail,
+        });
+      }
+      if (remoteShaBefore) {
+        const raw = await deps
+          .run(
+            ["rev-list", "--left-right", "--count", `HEAD...${remoteShaBefore}`],
+            input.worktreePath
+          )
+          .catch(() => "");
+        const [aheadRaw, behindRaw] = raw.trim().split(/\s+/).map(Number);
+        const ahead = Number.isFinite(aheadRaw) ? aheadRaw : 0;
+        const behind = Number.isFinite(behindRaw) ? behindRaw : 0;
+        if (behind > 0) {
+          const detail = `الحالة مختلفة: الفرع المحلي ${branch} متأخر عن origin/${branch} (خلف ${behind}، أمام ${ahead}). لم يُنشأ Commit ولم يُنفّذ Push.`;
+          stages.push(stage("verify", "failed", detail));
+          return finalize({
+            ...baseOutcome,
+            ok: false,
+            commitSha,
+            remoteSha: remoteShaBefore,
+            detail,
+          });
+        }
+      }
     }
 
     const pushed = await pushAndVerify(input.worktreePath, branch, commitSha, deps);
@@ -1126,8 +1212,10 @@ export async function runOldDesignTestSync(
       remoteSha: pushed.remoteSha,
       commitMessage,
       commitUrl: commitUrlFor(remoteUrl, commitSha),
-      changeCount: selected.length,
-      detail: `تمت مزامنة OLD إلى ${branch} ورفع Commit ${commitSha.slice(0, 7)}.`,
+      changeCount,
+      detail: commitCreated
+        ? `تمت مزامنة OLD إلى ${branch} ورفع Commit ${commitSha.slice(0, 7)}.`
+        : `تم رفع Commits موجودة على ${branch} عند ${commitSha.slice(0, 7)} دون إنشاء Commit جديد.`,
     });
   } catch (error) {
     const message =

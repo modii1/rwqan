@@ -324,3 +324,11 @@ test("deploy-live workflow supports OLD/NEW with source+expected_sha and keeps t
   assert.match(yml, /secrets\.WIF_SERVICE_ACCOUNT/);
 });
 
+
+test("LIVE uses design-aware source/SHA and never the legacy local preflight", () => {
+  const source = read("./deploy-bar.tsx");
+  assert.match(source, /startPublish\("LIVE"\)/);
+  assert.doesNotMatch(source, /livePreflightMutation\.mutate\(\)/);
+  assert.match(source, /source: liveSource/);
+  assert.match(source, /expectedSha: liveExpected/);
+});

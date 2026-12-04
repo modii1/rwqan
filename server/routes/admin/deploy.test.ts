@@ -1583,19 +1583,24 @@ test("publish refuses a client-supplied environment that conflicts with the serv
   });
 });
 
-test("a LIVE publish is NOT gated by Firebase auth: it reaches the executor and fails closed", async () => {
+test("a LIVE publish is NOT gated by Firebase auth: design dispatch fails closed", async () => {
   // Clear the globally-set credentials so this test simulates no auth.
   await __test_clearAllDeployCredentials();
 
   const store = new InMemoryDeploySystemStore({ seed: true });
   const app = buildApp(store, {
     collectChecks: async () => passingReport(),
+    dispatchLiveDesign: (async () => ({
+      kind: "blocked",
+      stage: "target",
+      reason: "GitHub LIVE blocked (test)",
+    })) as never,
   });
 
   await withServer(app, async (base) => {
-    // LIVE publishes are dispatched to GitHub Actions and never run the
+    // LIVE publishes are design-aware GitHub dispatches and never run the
     // Firebase CLI, so the Firebase OAuth gate must NEVER fire (no 403): the
-    // publish reaches the executor and fails closed there.
+    // publish reaches the design-aware dispatch and fails closed there.
     const toLive = await fetch(`${base}/api/admin/deploy/environment`, {
       method: "POST",
       headers: ADMIN_HEADERS,
@@ -1607,7 +1612,13 @@ test("a LIVE publish is NOT gated by Firebase auth: it reaches the executor and 
     const res = await fetch(url, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "auth-test", approve: true, environment: "LIVE" }),
+      body: JSON.stringify({
+        version: "auth-test",
+        approve: true,
+        environment: "LIVE",
+        source: "OLD",
+        expectedSha: FAKE_SHA,
+      }),
     });
     assert.notEqual(res.status, 403);
     assert.equal(res.status, 409);
@@ -2400,6 +2411,37 @@ test("publish-only retry dispatches without running the sync again", async () =>
 
 // â”€â”€ Phase B: design-aware LIVE publish (OLD/NEW â†’ LIVE) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+test("LIVE publish without an explicit source is refused before dispatch or local preflight", async () => {
+  let dispatched = 0;
+  let preflight = 0;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  const app = buildApp(liveStore, {
+    productionDeployEnabled: () => true,
+    runLivePreflight: async () => {
+      preflight += 1;
+      throw new Error("legacy preflight must not run for design-aware LIVE");
+    },
+    dispatchLiveDesign: (async () => {
+      dispatched += 1;
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/releases`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "LIVE", approve: true }),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.code, "DEPLOY_SOURCE_REQUIRED");
+    assert.equal(dispatched, 0);
+    assert.equal(preflight, 0);
+  });
+});
+
 test("LIVE publish with source OLD dispatches once to main (design-aware)", async () => {
   const sha = "1".repeat(40);
   const calls: Array<Record<string, unknown>> = [];
@@ -2407,6 +2449,9 @@ test("LIVE publish with source OLD dispatches once to main (design-aware)", asyn
   await liveStore.setEnvironment("LIVE");
   const app = buildApp(liveStore, {
     productionDeployEnabled: () => true,
+    runLivePreflight: async () => {
+      throw new Error("legacy preflight must not run for design-aware LIVE");
+    },
     dispatchLiveDesign: (async (request: Record<string, unknown>) => {
       calls.push(request);
       return {
