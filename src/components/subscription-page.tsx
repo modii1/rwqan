@@ -18,6 +18,7 @@ import { Progress } from "@/components/ui/progress";
 import { formatDiscount, getCurrencyLabel } from "@/lib/currency";
 import { validatePhoneNumber, validatePropertyNumber, validatePin, cleanName, validateTextInput, validateNumericInput, validateWhatsAppInput, validatePropertyNumberInput, validatePinInput } from "@/lib/validation";
 import { getSubscriptionTypeLabel, isPremiumSubscriptionType } from "@shared/subscriptionType";
+import { normalizePackageFeatures } from "@/lib/package-features";
 import {
   FREE_COMMISSION_CONSENT_TEXT,
   isFreeSubscriptionPackage,
@@ -237,6 +238,7 @@ export default function SubscriptionPage() {
   const selectedPackage = packages.find(p => p.id === selectedPackageId);
   const isFreePackage = isFreeSubscriptionPackage(selectedPackage);
   const requiresFreeCommissionConsent = isFreePackage;
+  const packageToViewFeatures = normalizePackageFeatures(packageToView?.features);
 
   const selectPackage = (packageId: string) => {
     setFreeCommissionConsentAccepted(false);
@@ -720,8 +722,9 @@ export default function SubscriptionPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
               {(showAllPackages ? packages : packages.slice(0, 4)).map((pkg) => {
                 const isExpanded = expandedPackages.has(pkg.id);
-                const featuresToShow = isExpanded ? pkg.features : (pkg.features || []).slice(0, 4);
-                const hasMoreFeatures = (pkg.features?.length || 0) > 4;
+                const allFeatures = normalizePackageFeatures(pkg.features);
+                const featuresToShow = isExpanded ? allFeatures : allFeatures.slice(0, 4);
+                const hasMoreFeatures = allFeatures.length > 4;
 
                 return (
                 <div
@@ -750,13 +753,13 @@ export default function SubscriptionPage() {
                   )}
                   
                   {/* Features List */}
-                  {pkg.features && pkg.features.length > 0 && (
+                  {allFeatures.length > 0 && (
                     <div className="mb-3">
                       <ul className="space-y-1">
                         {featuresToShow.map((feature, idx) => (
-                          <li key={idx} className="text-xs flex items-start gap-1.5">
+                          <li key={`${pkg.id}-feature-${idx}`} className="text-xs flex items-start gap-1.5">
                             <span className="text-[#80601B] font-bold mt-0.5">•</span>
-                            <span className="text-muted-foreground leading-tight">{feature}</span>
+                            <span className="text-muted-foreground leading-tight">{feature.text}</span>
                           </li>
                         ))}
                       </ul>
@@ -776,7 +779,7 @@ export default function SubscriptionPage() {
                           }}
                           className="text-xs text-[#80601B] font-semibold hover:underline mt-1"
                         >
-                          {isExpanded ? 'عرض أقل' : `عرض المزيد (${pkg.features.length - 4}+)`}
+                          {isExpanded ? 'عرض أقل' : `عرض المزيد (${allFeatures.length - 4}+)`}
                         </button>
                       )}
                     </div>
@@ -1215,14 +1218,14 @@ export default function SubscriptionPage() {
                   <p className="text-sm text-muted-foreground mb-1">مدة الاشتراك</p>
                   <p className="font-semibold">{packageToView.duration} يوم</p>
                 </div>
-                {packageToView.features && packageToView.features.length > 0 && (
+                {packageToViewFeatures.length > 0 && (
                   <div>
                     <p className="text-sm text-muted-foreground mb-2">الميزات:</p>
                     <ul className="space-y-1">
-                      {packageToView.features.map((feature, idx) => (
-                        <li key={idx} className="text-sm flex items-start gap-2">
+                      {packageToViewFeatures.map((feature, idx) => (
+                        <li key={`view-feature-${idx}`} className="text-sm flex items-start gap-2">
                           <span className="text-[#29372F] font-bold mt-0.5">✓</span>
-                          <span>{feature}</span>
+                          <span>{feature.text}</span>
                         </li>
                       ))}
                     </ul>

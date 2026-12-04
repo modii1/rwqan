@@ -1,20 +1,23 @@
 name: Deploy LIVE Rollout
 
+# RWQAN LIVE deploys an immutable LOCAL snapshot, not a branch tip. The admin
+# panel creates/pushes `rwqan-snapshot/<OLD|NEW>/<sha>` and TEST records
+# `rwqan-tested/<OLD|NEW>/<sha>` only after its rollout succeeds. This workflow
+# verifies BOTH tags before checking out and deploying that exact SHA.
+
 on:
   workflow_dispatch:
     inputs:
       source:
-        description: "LIVE design source: OLD (main) or NEW (test/unified-gateway-ui-only). Defaults to OLD (legacy)."
-        required: false
-        default: "OLD"
+        description: "LIVE design source: OLD or NEW"
+        required: true
         type: choice
         options:
           - OLD
           - NEW
       expected_sha:
-        description: "Full 40-hex approved application SHA. Leave EMPTY for the legacy path (deploy the dispatched tip)."
-        required: false
-        default: ""
+        description: "Full 40-hex snapshot SHA approved by the admin"
+        required: true
         type: string
 
 permissions:
@@ -29,53 +32,10 @@ jobs:
   deploy-live:
     name: App Hosting LIVE rollout
     runs-on: ubuntu-latest
-    # Production protection: when the repository defines a `live` environment
-    # with required reviewers, this job waits for that approval. It does NOT
-    # replace the ref/SHA guards below.
     environment: live
-    # Hard guard: LIVE accepts ONLY the two approved design refs.
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
 
     steps:
-      - name: Resolve approved target
-        id: approval
-        run: |
-          set -euo pipefail
-          SOURCE="${{ inputs.source }}"
-          EXPECTED="${{ inputs.expected_sha }}"
-          if [ -z "$SOURCE" ]; then SOURCE="OLD"; fi
-          if [ -z "$EXPECTED" ]; then
-            # LEGACY path (no inputs): only main may deploy, and the rollout
-            # uses the dispatched tip exactly as before.
-            if [ "${{ github.ref }}" != "refs/heads/main" ]; then
-              echo "::error::legacy LIVE deploy must run on main only."
-              exit 1
-            fi
-            if [ "$SOURCE" != "OLD" ]; then
-              echo "::error::legacy LIVE deploy only supports OLD/main."
-              exit 1
-            fi
-            echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-            echo "design_verified=false" >> "$GITHUB_OUTPUT"
-            echo "=== LEGACY LIVE: deploying ${{ github.sha }} from ${{ github.ref }} ==="
-            exit 0
-          fi
-          if ! echo "$EXPECTED" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "::error::expected_sha must be a full 40-hex commit SHA."
-            exit 1
-          fi
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SOURCE" != "OLD" ]; then
-            echo "::error::main is the OLD design only."
-            exit 1
-          fi
-          if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
-            echo "::error::test/unified-gateway-ui-only is the NEW design only."
-            exit 1
-          fi
-          echo "commit=$EXPECTED" >> "$GITHUB_OUTPUT"
-          echo "design_verified=true" >> "$GITHUB_OUTPUT"
-          echo "=== DESIGN LIVE: $SOURCE from ${{ github.ref }} at $EXPECTED ==="
-
       - name: Check WIF configuration
         id: auth
         env:
@@ -89,40 +49,67 @@ jobs:
             exit 1
           fi
 
-      # Design-aware path: verify the approved SHA belongs to the dispatched ref
-      # with FULL history, then build exactly that SHA.
-      - name: Check out dispatched ref for ancestry verification
-        if: steps.approval.outputs.design_verified == 'true'
+      # Get a git repository and the tags. The app source is still the exact
+      # expected_sha; this checkout is only for verification/fetch.
+      - name: Check out dispatch ref for snapshot verification
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
 
-      - name: Verify approved SHA belongs to the dispatched ref
-        if: steps.approval.outputs.design_verified == 'true'
+      - name: Verify snapshot and TEST evidence
+        id: approval
         run: |
           set -euo pipefail
-          if ! git cat-file -e "${{ inputs.expected_sha }}^{commit}" 2>/dev/null; then
-            echo "::error::expected_sha is not present in the repository: ${{ inputs.expected_sha }}"
+          SOURCE="${{ inputs.source }}"
+          EXPECTED="${{ inputs.expected_sha }}"
+          if ! echo "$EXPECTED" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::expected_sha must be a full 40-hex commit SHA."
             exit 1
           fi
-          if ! git merge-base --is-ancestor "${{ inputs.expected_sha }}" "${{ github.sha }}"; then
-            echo "::error::approved SHA is not part of the dispatched ref (expected=${{ inputs.expected_sha }}, ref tip=${{ github.sha }})."
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SOURCE" != "OLD" ]; then
+            echo "::error::main is the OLD design only."
             exit 1
           fi
-          echo "=== Verified ${{ inputs.expected_sha }} is part of ${{ github.ref }} ==="
+          if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
+            echo "::error::test/unified-gateway-ui-only is the NEW design only."
+            exit 1
+          fi
 
-      - name: Check out exact approved SHA
-        if: steps.approval.outputs.design_verified == 'true'
+          SNAPSHOT_TAG="rwqan-snapshot/${SOURCE}/${EXPECTED}"
+          TESTED_TAG="rwqan-tested/${SOURCE}/${EXPECTED}"
+          git fetch --no-tags origin "+refs/tags/${SNAPSHOT_TAG}:refs/tags/${SNAPSHOT_TAG}"
+          git fetch --no-tags origin "+refs/tags/${TESTED_TAG}:refs/tags/${TESTED_TAG}"
+
+          SNAPSHOT_SHA=$(git rev-parse "refs/tags/${SNAPSHOT_TAG}^{}")
+          TESTED_SHA=$(git rev-parse "refs/tags/${TESTED_TAG}^{}")
+          if [ "$SNAPSHOT_SHA" != "$EXPECTED" ]; then
+            echo "::error::Snapshot tag ${SNAPSHOT_TAG} points to ${SNAPSHOT_SHA}, not ${EXPECTED}."
+            exit 1
+          fi
+          if [ "$TESTED_SHA" != "$EXPECTED" ]; then
+            echo "::error::TEST evidence ${TESTED_TAG} points to ${TESTED_SHA}, not ${EXPECTED}. Test this exact snapshot on TEST first."
+            exit 1
+          fi
+
+          COMMIT_MSG=$(git cat-file -p "$EXPECTED")
+          if ! echo "$COMMIT_MSG" | grep -qx "RWQAN-Design: ${SOURCE}"; then
+            echo "::error::Snapshot design marker does not match ${SOURCE}."
+            exit 1
+          fi
+          if ! echo "$COMMIT_MSG" | grep -qx "RWQAN-Snapshot: 1"; then
+            echo "::error::Commit ${EXPECTED} is not a RWQAN snapshot."
+            exit 1
+          fi
+
+          echo "commit=$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "=== Verified snapshot ${EXPECTED} (${SOURCE}) and TEST evidence ==="
+
+      - name: Check out exact approved snapshot SHA
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.expected_sha }}
           fetch-depth: 1
-
-      # Legacy path: check out the dispatched ref exactly as before.
-      - name: Check out repository (legacy)
-        if: steps.approval.outputs.design_verified != 'true'
-        uses: actions/checkout@v4
 
       - name: Authenticate to Google Cloud (WIF)
         if: steps.auth.outputs.mode == 'wif'

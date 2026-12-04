@@ -1,11 +1,19 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Building2, KeyRound, Loader2, Plus, ShieldCheck } from "lucide-react";
+import {
+  Building2,
+  KeyRound,
+  Loader2,
+  Plus,
+  ShieldCheck,
+} from "lucide-react";
+import { FaWhatsapp } from "react-icons/fa";
 import { normalizePhoneDigits } from "@shared/phone";
 
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -29,15 +37,42 @@ import {
 import { queryClient } from "@/lib/queryClient";
 import { cleanPropertyNumber } from "@/lib/validation";
 
+/**
+ * OwnerAccountManager — owner ACCOUNT verification status + notification card.
+ *
+ * The notification is driven ONLY by the real owner-account verification state
+ * (`hasOwnerAccount` from the owner session). It is intentionally NOT linked to
+ * the property approval status (`property.verificationStatus`) nor to the
+ * subscription status — those are separate concerns and must not decide whether
+ * this WhatsApp-verification reminder is shown.
+ *
+ * States:
+ *   - Verified   : hasOwnerAccount === true → Building2+Plus icon, no dot,
+ *                   no pulse, no frame, no card.
+ *   - Unverified : default → ShieldCheck icon (red), red pulsing dot badge,
+ *                   light red frame, and the approved reminder card.
+ *
+ * The card appears directly below the icon with an arrow pointing up.
+ * Click on the icon toggles the card (desktop & mobile); clicking outside closes
+ * it. Not dependent on hover. The card uses fixed positioning so it is never
+ * clipped by parent overflow or stacking context.
+ */
 export function OwnerAccountManager() {
   const { toast } = useToast();
   const [open, setOpen] = useState(false);
+  const [cardOpen, setCardOpen] = useState(false);
   const [propertyNumber, setPropertyNumber] = useState("");
   const [code, setCode] = useState("");
   const [challenge, setChallenge] = useState<OwnerAccountChallenge | null>(null);
   const [isPropertyConfirmed, setIsPropertyConfirmed] = useState(false);
   const [error, setError] = useState("");
   const [isBusy, setIsBusy] = useState(false);
+  const [cardPosition, setCardPosition] = useState<{ top: number; left: number } | null>(null);
+
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+
   const { data: session } = useQuery<OwnerSession>({
     queryKey: ["/api/owner/session"],
     queryFn: async () => {
@@ -53,29 +88,60 @@ export function OwnerAccountManager() {
   });
 
   const hasOwnerAccount = session?.hasOwnerAccount === true;
+  // The ONLY signal for this reminder: the real owner-account verification state.
+  const isUnverified = !hasOwnerAccount;
   const actionLabel = hasOwnerAccount ? "إضافة عقار" : "توثيق حساب المالك";
 
+  // Position the card directly below the button using fixed positioning so it is
+  // never clipped by parent overflow or stacking context.
   useEffect(() => {
-    if (open) return;
-    setPropertyNumber("");
-    setCode("");
-    setChallenge(null);
-    setIsPropertyConfirmed(false);
-    setError("");
-    setIsBusy(false);
-  }, [open]);
+    if (!isUnverified || !cardOpen || !buttonRef.current) {
+      setCardPosition(null);
+      return;
+    }
+    const rect = buttonRef.current.getBoundingClientRect();
+    setCardPosition({
+      top: rect.bottom + 8,
+      left: Math.max(8, rect.left + rect.width / 2 - 140), // center 280px card
+    });
+  }, [isUnverified, cardOpen]);
 
-  if (!session?.isLoggedIn) return null;
+  // Close the card when clicking outside (desktop & mobile).
+  const handleOutsideClick = useCallback(
+    (event: MouseEvent | TouchEvent) => {
+      if (!cardOpen) return;
+      if (wrapperRef.current && wrapperRef.current.contains(event.target as Node)) return;
+      if (cardRef.current && cardRef.current.contains(event.target as Node)) return;
+      setCardOpen(false);
+    },
+    [cardOpen],
+  );
+
+  useEffect(() => {
+    if (cardOpen) {
+      document.addEventListener("mousedown", handleOutsideClick);
+      document.addEventListener("touchstart", handleOutsideClick);
+    }
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+      document.removeEventListener("touchstart", handleOutsideClick);
+    };
+  }, [cardOpen, handleOutsideClick]);
+
+  useEffect(() => {
+    if (!session?.isLoggedIn) {
+      setCardOpen(false);
+    }
+  }, [session?.isLoggedIn]);
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (isBusy) return;
     setOpen(nextOpen);
+    if (nextOpen) setCardOpen(false);
   };
 
   const handlePropertyNumberChange = (value: string) => {
     setPropertyNumber(cleanPropertyNumber(value));
-    // Changing the target property invalidates any confirmation and any
-    // previously issued challenge/code; the user must start over.
     setIsPropertyConfirmed(false);
     setChallenge(null);
     setCode("");
@@ -171,8 +237,6 @@ export function OwnerAccountManager() {
           failureCode === "CHALLENGE_CONTEXT_INVALID" ||
           failureCode === "ATTEMPTS_EXHAUSTED"
         ) {
-          // The challenge is no longer usable; return to the start so the user
-          // explicitly re-confirms the target property before a new attempt.
           setChallenge(null);
           setCode("");
           setIsPropertyConfirmed(false);
@@ -185,6 +249,7 @@ export function OwnerAccountManager() {
         queryClient.invalidateQueries({ queryKey: ["/api/owner/properties"] }),
       ]);
       setOpen(false);
+      setCardOpen(false);
       toast({
         title: hasOwnerAccount ? "تمت إضافة العقار" : "تم توثيق حساب المالك",
         description: hasOwnerAccount
@@ -212,26 +277,111 @@ export function OwnerAccountManager() {
 
   return (
     <>
-      <Button
-        type="button"
-        variant="outline"
-        onClick={() => setOpen(true)}
-        title={actionLabel}
-        aria-label={actionLabel}
-        className="h-10 flex-none gap-1.5 border-[#d8c9a8] bg-[#fffdf8] px-2 text-[#654f1d] hover:bg-[#fbf7ee] sm:px-3"
-        data-testid="button-owner-account-manager"
-      >
-        {hasOwnerAccount ? (
+      <div ref={wrapperRef} className="inline-block">
+        <Button
+          ref={buttonRef}
+          type="button"
+          variant="outline"
+          onClick={() => {
+            // نقر على الأيقونة يفتح/يُغلق البطاقة (كمبيوتر وجوال)
+            if (isUnverified) setCardOpen((prev) => !prev);
+          }}
+          title={actionLabel}
+          aria-label={actionLabel}
+          aria-expanded={cardOpen}
+          aria-haspopup="true"
+          className={cn(
+            "h-10 flex-none gap-1.5 px-2 text-[#654f1d] hover:bg-[#fbf7ee] sm:px-3 transition-colors",
+            isUnverified
+              ? "border-red-200 bg-red-50 ring-1 ring-red-200/60 focus-visible:ring-2 focus-visible:ring-red-500"
+              : "border-[#d8c9a8] bg-[#fffdf8]",
+            isBusy && "pointer-events-none opacity-50",
+          )}
+          data-testid="button-owner-account-manager"
+        >
           <span className="relative">
-            <Building2 className="h-4 w-4" aria-hidden="true" />
-            <Plus className="absolute -left-1.5 -top-1.5 h-3 w-3 rounded-full bg-[#fffdf8]" aria-hidden="true" />
+            {hasOwnerAccount ? (
+              <span className="relative">
+                <Building2 className="h-4 w-4" aria-hidden="true" />
+                <Plus className="absolute -left-1.5 -top-1.5 h-3 w-3 rounded-full bg-[#fffdf8]" aria-hidden="true" />
+              </span>
+            ) : (
+              <ShieldCheck className="h-4 w-4 text-red-600" aria-hidden="true" />
+            )}
+            {isUnverified && (
+              <span
+                className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-red-500 border-2 border-white shadow-sm animate-pulse"
+                aria-hidden="true"
+              />
+            )}
           </span>
-        ) : (
-          <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-        )}
-        <span className="text-xs sm:hidden">{hasOwnerAccount ? "إضافة" : "توثيق"}</span>
-        <span className="hidden sm:inline lg:hidden xl:inline">{actionLabel}</span>
-      </Button>
+          <span className="text-xs sm:hidden">{hasOwnerAccount ? "إضافة" : "توثيق"}</span>
+          <span className="hidden sm:inline lg:hidden xl:inline">{actionLabel}</span>
+        </Button>
+      </div>
+
+      {isUnverified && cardOpen && cardPosition && (
+        <div
+          ref={cardRef}
+          className="fixed z-[100] w-[280px] rounded-xl border border-[#d8c9a8] bg-white p-4 text-right shadow-2xl shadow-black/[0.12]"
+          style={{
+            top: cardPosition.top,
+            left: cardPosition.left,
+            pointerEvents: "auto",
+          }}
+          dir="rtl"
+        >
+          {/* السهم الصغير الذي يشير إلى الأيقونة */}
+          <div
+            className="absolute -top-2 left-[calc(50%-6px)] h-0 w-0 border-l-[6px] border-r-[6px] border-b-[6px] border-transparent border-t-red-500"
+            aria-hidden="true"
+          />
+
+          <div className="flex items-start gap-2">
+            <div className="mt-0.5 inline-flex h-8 w-8 flex-none items-center justify-center rounded-lg bg-[#fdecea] text-red-600">
+              <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-base font-bold leading-6 text-[#2f2a1f]">
+                مطلوب توثيق حسابك
+              </h3>
+              <p className="mt-0.5 text-xs leading-5 text-[#6f6249]">
+                للاستفادة من خدمات المنصة واستقبال أكواد التحقق عبر واتساب، يرجى
+                إكمال توثيق حسابك.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-2 flex items-center gap-1.5">
+            <FaWhatsapp className="h-4 w-4 text-[#25D366]" aria-hidden="true" />
+            <span className="text-xs font-medium text-green-700">واتساب</span>
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <Button
+              type="button"
+              variant="default"
+              onClick={() => {
+                setCardOpen(false);
+                setOpen(true);
+              }}
+              disabled={isBusy}
+              className="bg-[#1e5e2e] text-xs font-semibold text-white py-2 hover:bg-[#1a5028]"
+            >
+              إكمال التوثيق الآن
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setCardOpen(false)}
+              disabled={isBusy}
+              className="text-xs font-medium py-2 text-[#687064]"
+            >
+              ليس الآن
+            </Button>
+          </div>
+        </div>
+      )}
 
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent

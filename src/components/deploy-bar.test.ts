@@ -23,10 +23,14 @@ test("the deploy bar only probes the admin API in a development build", () => {
 
 test("the deploy bar shows TEST/LIVE publish, environment switch, restore (no generic publish)", () => {
   const source = read("./deploy-bar.tsx");
-  // The generic cloud "نشر" button was removed; each environment has its own.
+  // The generic cloud "نشر" button was removed. TEST has ONE entry (the
+  // source-aware sync that also publishes); LIVE keeps its own publish button.
   assert.doesNotMatch(source, /data-testid="deploy-bar-publish"/);
-  assert.match(source, /data-testid="deploy-bar-publish-test"/);
+  assert.doesNotMatch(source, /data-testid="deploy-bar-publish-test"/);
+  assert.match(source, /data-testid="deploy-bar-upload-test"/);
   assert.match(source, /data-testid="deploy-bar-publish-live"/);
+  assert.match(source, /مزامنة ونشر إلى TEST/);
+  assert.match(source, /source: testPublishSource/);
   assert.match(source, /data-testid="deploy-bar-environment"/);
   assert.match(source, /data-testid="deploy-bar-restore"/);
   assert.match(source, /تبديل البيئة/);
@@ -126,13 +130,13 @@ test("the mismatch guard runs BEFORE any confirmation, separated per environment
   // Use the PUBLISH confirmation text, not an unrelated confirm elsewhere in
   // the component (e.g. the LIVE sync confirmation).
   const confirm = source.indexOf(
-    "هل تريد تحديث الموقع الرسمي بآخر نسخة موجودة على فرعه؟"
+    "هل تريد نشر نفس Snapshot الذي نجح على TEST إلى الموقع الرسمي؟"
   );
   assert.ok(mismatch > 0 && confirm > 0 && mismatch < confirm);
   // Each environment targets its own tracked env; LIVE publish uses its own
   // workflow and explicit confirmation (no separate production opt-in).
   assert.match(source, /state\.productionDeployEnabled/);
-  assert.match(source, /هل تريد تحديث الموقع الرسمي بآخر نسخة موجودة على فرعه؟/);
+  assert.match(source, /هل تريد نشر نفس Snapshot الذي نجح على TEST إلى الموقع الرسمي؟/);
   assert.match(source, /rwqan\.sa/);
   // Success is only claimed after the post-deploy verification passed.
   assert.match(source, /release\?\.postDeploy\?\.ok === true/);
@@ -149,12 +153,18 @@ test("publish carries the requested environment and explicit approval from the c
   assert.doesNotMatch(source, /requestedTarget/);
 });
 
-test("TEST and LIVE publish buttons are independent, with a real status chip", () => {
+test("TEST has one source-aware entry (sync+publish) and LIVE keeps its own button", () => {
   const source = read("./deploy-bar.tsx");
-  // Two separate buttons, one per environment, with plain Arabic labels.
-  assert.match(source, /data-testid="deploy-bar-publish-test"/);
+  // ONE TEST entry: the sync button syncs the selected source, then the server
+  // dispatches the publish exactly once. The standalone TEST button is gone.
+  assert.doesNotMatch(source, /data-testid="deploy-bar-publish-test"/);
+  assert.doesNotMatch(source, /نشر نسخة التجربة/);
+  assert.match(source, /data-testid="deploy-bar-upload-test"/);
+  assert.match(source, /مزامنة ونشر إلى TEST/);
+  assert.match(source, /source: testPublishSource/);
+  assert.match(source, /data\.publish/);
+  // LIVE keeps its own publish button and label.
   assert.match(source, /data-testid="deploy-bar-publish-live"/);
-  assert.match(source, /نشر نسخة التجربة/);
   assert.match(source, /نشر الموقع الرسمي/);
   // Each environment points at ITS OWN GitHub workflow — never crossed.
   assert.match(source, /actions\/workflows\/deploy-test\.yml/);
@@ -223,22 +233,27 @@ test("pre-publish check button sends the request and shows pending/progress/resu
   assert.match(source, /setQueryData/);
 });
 
-test("TEST publish no longer auto-commits or auto-pushes; it warns about local changes", () => {
+test("TEST publish saves an immutable LOCAL snapshot and never auto-commits or auto-pushes", () => {
   const source = read("./deploy-bar.tsx");
   assert.doesNotMatch(source, /autoCommit/);
   assert.doesNotMatch(source, /DeployTestAutoCommitService/);
   assert.match(source, /localChangesIgnored/);
-  assert.match(source, /لن تُنشر هذه التغييرات/);
-  assert.match(source, /آخر Commit معتمد/);
+  assert.match(source, /snapshot: true/);
+  assert.match(source, /سيُحفظ العمل المحلي الآن في Snapshot ثابت/);
+  assert.match(source, /Snapshot tag/);
+  // Never fall back to the old server's pinned `sha` field.
+  assert.match(source, /snapshotProtocol !== 2/);
+  assert.match(source, /const snapshotSha = info\?\.snapshotSha \?\? null/);
+  assert.doesNotMatch(source, /info\?\.snapshotSha \?\? info\?\.sha/);
 });
 
 
 test("TEST publish confirmation and result messages use plain Arabic (no technical jargon)", () => {
   const source = read("./deploy-bar.tsx");
   // The confirmation prompt is written for a non-technical site owner.
-  assert.match(source, /هل تريد تحديث بيئة التجربة/);
+  assert.match(source, /تأكيد حفظ Snapshot المحلي ونشره إلى بيئة التجربة/);
   assert.match(source, /رابط بيئة التجربة/);
-  assert.match(source, /يبدأ التحديث من GitHub تلقائيًا/);
+  assert.match(source, /سيُستخدم نفس هذا الـSHA/);
   assert.match(source, /الموافقة هنا طلب بدء التحديث فقط/);
   // No technical terms in the confirm/result surface.
   assert.doesNotMatch(source, /workflow_dispatch/);
@@ -290,4 +305,35 @@ test("global CSS offsets the layout only while the deploy bar is active", () => 
   assert.match(css, /html\.rwqan-deploy-active/);
   assert.match(css, /--rwqan-deploy-bar-height/);
   assert.match(css, /html\.rwqan-deploy-active body\s*\{[\s\S]*padding-top/);
+});
+
+test("deploy-live workflow deploys only a TEST-verified snapshot SHA", () => {
+  const yml = read("../../.github/workflows/deploy-live.yml");
+  // Design-aware inputs + production environment protection.
+  assert.match(yml, /^\s*source:/m);
+  assert.match(yml, /^\s*expected_sha:/m);
+  assert.match(yml, /environment: live/);
+  // Both approved design refs are accepted; anything else is refused.
+  assert.match(yml, /refs\/heads\/main/);
+  assert.match(yml, /refs\/heads\/test\/unified-gateway-ui-only/);
+  // The snapshot tag is the application source; ancestry is no longer enough.
+  assert.match(yml, /rwqan-snapshot\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
+  assert.match(yml, /rwqan-tested\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
+  assert.match(yml, /RWQAN-Design:/);
+  assert.doesNotMatch(yml, /merge-base --is-ancestor/);
+  // The rollout uses the verified approved commit (not a guessed value).
+  assert.match(yml, /steps\.approval\.outputs\.commit/);
+  assert.doesNotMatch(yml, /LEGACY/);
+  assert.doesNotMatch(yml, /github\.sha/);
+  // Never weakens the existing WIF secret usage.
+  assert.match(yml, /secrets\.WIF_PROVIDER/);
+  assert.match(yml, /secrets\.WIF_SERVICE_ACCOUNT/);
+});
+
+test("LIVE uses design-aware source/SHA and never the legacy local preflight", () => {
+  const source = read("./deploy-bar.tsx");
+  assert.match(source, /startPublish\("LIVE"\)/);
+  assert.doesNotMatch(source, /livePreflightMutation\.mutate\(\)/);
+  assert.match(source, /source: liveSource/);
+  assert.match(source, /expectedSha: liveExpected/);
 });

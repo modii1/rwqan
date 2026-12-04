@@ -40,7 +40,7 @@ function appWith(projectId: string | null, commit: string | null): express.Expre
 }
 
 test("serves the running version on the isolated DEV project", async () => {
-  await withServer(appWith("rwqan-sa-dev", SHA), async (base) => {
+  await withServer(appWith("rwqan-757", SHA), async (base) => {
     const res = await fetch(`${base}/api/deploy-version`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "no-store, private");
@@ -50,8 +50,8 @@ test("serves the running version on the isolated DEV project", async () => {
   });
 });
 
-test("is not served on the production project", async () => {
-  await withServer(appWith("rwqan-757", SHA), async (base) => {
+test("is not served on a project outside the approved TEST backend", async () => {
+  await withServer(appWith("rwqan-other", SHA), async (base) => {
     const res = await fetch(`${base}/api/deploy-version`);
     assert.equal(res.status, 404);
   });
@@ -65,7 +65,7 @@ test("is not served when the project cannot be identified", async () => {
 });
 
 test("ignores client-supplied commit/version values entirely", async () => {
-  await withServer(appWith("rwqan-sa-dev", SHA), async (base) => {
+  await withServer(appWith("rwqan-757", SHA), async (base) => {
     const res = await fetch(
       `${base}/api/deploy-version?commit=${"d".repeat(40)}&version=9.9.9`,
     );
@@ -76,7 +76,7 @@ test("ignores client-supplied commit/version values entirely", async () => {
 });
 
 test("reports an unverifiable commit as null (the probe then fails closed)", async () => {
-  await withServer(appWith("rwqan-sa-dev", null), async (base) => {
+  await withServer(appWith("rwqan-757", null), async (base) => {
     const res = await fetch(`${base}/api/deploy-version`);
     assert.equal(res.status, 200);
     const body = (await res.json()) as { commit: string | null };
