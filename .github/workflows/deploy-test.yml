@@ -1,0 +1,168 @@
+# RWQAN TEST deploys an immutable LOCAL snapshot, not a branch tip.
+#
+# The admin panel builds the selected design's LOCAL worktree into a snapshot
+# commit, pushes `rwqan-snapshot/<OLD|NEW>/<sha>`, and dispatches this workflow
+# with that exact SHA. TEST verifies the snapshot tag and design marker, checks
+# out the exact SHA, creates the rollout, and — only after success — records
+# `rwqan-tested/<OLD|NEW>/<sha>` so LIVE can prove it is the same tested SHA.
+#
+# Authentication — Workload Identity Federation ONLY.
+#   Repository secrets: WIF_PROVIDER, WIF_SERVICE_ACCOUNT
+#   The provider must admit the dispatch refs (main, test/old-design,
+#   test/unified-gateway-ui-only) on repository modii1/rwqan.
+#
+# permissions.contents is write ONLY for the tested-tag evidence. No branch is
+# pushed and no commit is created by this workflow.
+
+name: Deploy TEST Rollout
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "مصدر النشر إلى TEST: OLD أو NEW"
+        required: true
+        type: choice
+        options:
+          - OLD
+          - NEW
+      expected_sha:
+        description: "Full 40-hex snapshot SHA approved by the admin"
+        required: true
+        type: string
+
+permissions:
+  contents: write # create the immutable rwqan-tested/<design>/<sha> tag
+  id-token: write # Workload Identity Federation
+
+concurrency:
+  group: deploy-test
+  cancel-in-progress: false
+
+jobs:
+  deploy-test:
+    name: App Hosting TEST rollout
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/old-design' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
+
+    steps:
+      - name: Check WIF configuration
+        id: auth
+        env:
+          HAS_WIF_PROVIDER: ${{ secrets.WIF_PROVIDER != '' }}
+          HAS_WIF_SA: ${{ secrets.WIF_SERVICE_ACCOUNT != '' }}
+        run: |
+          if [ "$HAS_WIF_PROVIDER" = "true" ] && [ "$HAS_WIF_SA" = "true" ]; then
+            echo "mode=wif" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Workload Identity Federation is not configured. Add WIF_PROVIDER and WIF_SERVICE_ACCOUNT to repository secrets."
+            exit 1
+          fi
+
+      - name: Check out dispatch ref for snapshot verification
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+
+      - name: Verify approved LOCAL snapshot
+        id: approval
+        run: |
+          set -euo pipefail
+          SOURCE="${{ inputs.source }}"
+          EXPECTED="${{ inputs.expected_sha }}"
+          if { [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/test/old-design" ]; } && [ "$SOURCE" != "OLD" ]; then
+            echo "::error::OLD requires main or test/old-design."
+            exit 1
+          fi
+          if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
+            echo "::error::NEW requires test/unified-gateway-ui-only."
+            exit 1
+          fi
+          if ! echo "$EXPECTED" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::expected_sha must be a full 40-hex commit SHA."
+            exit 1
+          fi
+
+          SNAPSHOT_TAG="rwqan-snapshot/${SOURCE}/${EXPECTED}"
+          git fetch --no-tags origin "+refs/tags/${SNAPSHOT_TAG}:refs/tags/${SNAPSHOT_TAG}"
+          SNAPSHOT_SHA=$(git rev-parse "refs/tags/${SNAPSHOT_TAG}^{}")
+          if [ "$SNAPSHOT_SHA" != "$EXPECTED" ]; then
+            echo "::error::Snapshot tag ${SNAPSHOT_TAG} points to ${SNAPSHOT_SHA}, not ${EXPECTED}."
+            exit 1
+          fi
+
+          COMMIT_MSG=$(git cat-file -p "$EXPECTED")
+          if ! echo "$COMMIT_MSG" | grep -qx "RWQAN-Design: ${SOURCE}"; then
+            echo "::error::Snapshot design marker does not match ${SOURCE}."
+            exit 1
+          fi
+          if ! echo "$COMMIT_MSG" | grep -qx "RWQAN-Snapshot: 1"; then
+            echo "::error::Commit ${EXPECTED} is not a RWQAN snapshot."
+            exit 1
+          fi
+
+          echo "commit=$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "=== Verified snapshot ${EXPECTED} (${SOURCE}) ==="
+
+      - name: Check out exact approved snapshot SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 1
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        if: steps.auth.outputs.mode == 'wif'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+          project_id: rwqan-757
+
+      - name: Install Firebase CLI
+        if: steps.auth.outputs.mode == 'wif'
+        run: |
+          npm install --global firebase-tools@15.22.3
+          firebase --version
+
+      - name: Diagnose WIF identity and project access (temporary, no secrets)
+        if: steps.auth.outputs.mode == 'wif'
+        run: |
+          echo "=== Active identity ==="
+          gcloud auth list --filter=status:ACTIVE --format="value(account)"
+          echo "=== Project ID ==="
+          gcloud config get-value project
+          echo "=== Project number ==="
+          gcloud projects describe $(gcloud config get-value project) --format="value(projectNumber)"
+          echo "=== Firebase App Hosting API status ==="
+          gcloud services list --filter="name:firebaseapphosting.googleapis.com" --format="value(name,state)" || true
+          echo "=== Service Usage roles ==="
+          gcloud projects get-iam-policy $(gcloud config get-value project) \
+            --filter="bindings.role:roles/serviceusage.serviceUsageConsumer OR bindings.role:roles/serviceusage.serviceUsageAdmin" \
+            --format="value(bindings.role,bindings.members[])" || true
+
+      - name: Create App Hosting TEST rollout
+        if: steps.auth.outputs.mode == 'wif'
+        run: |
+          firebase -P rwqan-757 -c firebase.dev.json apphosting:rollouts:create rwqan-backend \
+            --git-commit ${{ steps.approval.outputs.commit }} \
+            --force
+
+      - name: Record TEST-verified snapshot for LIVE
+        run: |
+          set -euo pipefail
+          SOURCE="${{ inputs.source }}"
+          EXPECTED="${{ inputs.expected_sha }}"
+          TESTED_TAG="rwqan-tested/${SOURCE}/${EXPECTED}"
+          EXISTING=$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}" | awk '{print $1}' | head -n 1)
+          if [ -n "$EXISTING" ]; then
+            if [ "$EXISTING" != "$EXPECTED" ]; then
+              echo "::error::Existing ${TESTED_TAG} points to ${EXISTING}, not ${EXPECTED}."
+              exit 1
+            fi
+            echo "=== TEST evidence already recorded for ${EXPECTED} ==="
+            exit 0
+          fi
+          git tag "$TESTED_TAG" "$EXPECTED"
+          git push origin "refs/tags/${TESTED_TAG}"
+          echo "=== Recorded TEST evidence: ${TESTED_TAG} ==="

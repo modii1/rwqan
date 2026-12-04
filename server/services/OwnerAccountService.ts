@@ -127,6 +127,7 @@ export type OwnerAccountOtpErrorCode =
   | "INVALID_CODE_FORMAT"
   | "ACCOUNT_NOT_FOUND"
   | "ACCOUNT_DISABLED"
+  | "ACCOUNT_NOT_VERIFIED"
   | "PROPERTY_NOT_FOUND"
   | "PROPERTY_PHONE_INVALID"
   | "RATE_LIMITED"
@@ -253,20 +254,43 @@ export class OwnerAccountService {
     } catch {
       throw this.unavailable();
     }
-    // Unknown and disabled accounts intentionally follow the same issue path.
-    // This prevents the public challenge endpoint from becoming a phone-account
-    // enumeration oracle. Verification still fails closed after code proof.
-    const opaqueAccountId = account?.status === "active"
-      ? account.id
-      : this.newOpaqueId();
+    // Phone login requires a verified AND activated owner account. An unknown
+    // account means the owner has never completed verification; a non-active
+    // account means it is not activated. In both cases we must NOT issue an OTP
+    // and must NOT call the WhatsApp sender — fail closed with a dedicated code
+    // so the client can show the verification guidance and the property-number
+    // login fallback.
+    if (!account || account.status !== "active") {
+      throw new OwnerAccountOtpError(
+        "ACCOUNT_NOT_VERIFIED",
+        403,
+        "يتطلب حسابك التوثيق",
+      );
+    }
+    // An active account must also be linked to at least one verified/active
+    // property membership; otherwise phone login could never complete (the OTP
+    // verify step already rejects it). Refuse BEFORE issuing the OTP so no code
+    // is created and WhatsApp is never called.
+    let memberships: OwnerPropertyMembership[];
+    try {
+      memberships = await this.store.listActiveMemberships(account.id);
+    } catch {
+      throw this.unavailable();
+    }
+    if (memberships.length === 0) {
+      throw new OwnerAccountOtpError(
+        "ACCOUNT_NOT_VERIFIED",
+        403,
+        "يتطلب حسابك التوثيق",
+      );
+    }
     return this.issue({
       purpose: "login",
       phone,
       phoneSubject,
-      ownerAccountId: opaqueAccountId,
+      ownerAccountId: account.id,
       propertyNumber: null,
       ipAddress: input.ipAddress,
-      deliver: account?.status === "active",
     });
   }
 

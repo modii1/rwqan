@@ -234,6 +234,7 @@ export default function OwnerLogin({ initialMode = "owner" }: OwnerLoginProps) {
               <OwnerAccountLogin
                 onAuthenticated={handleOwnerAccountAuthenticated}
                 onBusyChange={setIsOwnerAccountBusy}
+                onUsePropertyLogin={() => setOwnerLoginMethod("legacy")}
               />
             </TabsContent>
 
