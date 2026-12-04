@@ -7,7 +7,7 @@
  * reused by the executor, the health probe, and the route.
  *
  * Targets are resolved from the active deploy environment:
- *   - TEST → the isolated development backend `rwqan-sa-dev` / `rwqan-dev-backend`
+ *   - TEST → the TEST backend `rwqan-757` / `rwqan-backend`
  *     (the safe default; a production project/host is refused);
  *   - LIVE → the production backend `rwqan-757` / `rwqan` serving
  *     `https://rwqan.sa`, and ONLY when production deploys are explicitly
@@ -30,9 +30,9 @@ export interface DeployTarget {
 /** The active deploy environment selects the target. */
 export type DeployTargetEnvironment = "TEST" | "LIVE" | "LOCAL";
 
-export const DEPLOY_DEV_PROJECT_ID = "rwqan-sa-dev";
-export const DEPLOY_DEV_BACKEND_ID = "rwqan-dev-backend";
-export const DEPLOY_DEV_BASE_URL = "https://rwqan-dev-backend--rwqan-sa-dev.europe-west4.hosted.app";
+export const DEPLOY_DEV_PROJECT_ID = "rwqan-757";
+export const DEPLOY_DEV_BACKEND_ID = "rwqan-backend";
+export const DEPLOY_DEV_BASE_URL = "https://rwqan-backend--rwqan-757.europe-west4.hosted.app";
 
 /** The real production project/backend serving https://rwqan.sa. */
 export const DEPLOY_PROD_PROJECT_ID = "rwqan-757";
@@ -131,7 +131,9 @@ export function resolveDeployTarget(
     projectId: DEPLOY_DEV_PROJECT_ID,
     backendId: DEPLOY_DEV_BACKEND_ID,
     baseUrl: rawBaseUrl || null,
-    location: location || null,
+    // The approved TEST backend serves the europe-west4 region unless an
+    // explicit location is configured.
+    location: location || "europe-west4",
   };
 }
 
@@ -171,6 +173,16 @@ export function deployTargetBlockers(
         "بيئة الإنتاج تتطلب مشروع الإنتاج الرسمي rwqan-757 — يُرفض أي مشروع آخر.",
       );
     }
+    if (target.backendId?.trim() !== DEPLOY_PROD_BACKEND_ID) {
+      blockers.push(
+        "بيئة الإنتاج تتطلب خدمة الاستضافة rwqan — يُرفض أي خدمة أخرى.",
+      );
+    }
+    if (target.baseUrl && target.baseUrl !== DEPLOY_PROD_BASE_URL) {
+      blockers.push(
+        "رابط التحقق في بيئة الإنتاج يجب أن يكون https://rwqan.sa — يُرفض أي رابط آخر.",
+      );
+    }
   } else if (environment === "LOCAL") {
     if (projectId !== DEPLOY_LOCAL_PROJECT_ID) {
       blockers.push("المشروع المستهدف غير معروف — يُسمح فقط بمشروع التطوير المحلي.");
@@ -178,10 +190,25 @@ export function deployTargetBlockers(
     if (target.backendId?.trim() !== DEPLOY_LOCAL_BACKEND_ID) {
       blockers.push("خدمة الاستضافة المستهدفة غير معروفة — يُسمح فقط بخدمة التطوير المحلية.");
     }
+  } else if (environment === "TEST") {
+    // TEST → the approved App Hosting backend `rwqan-backend` inside the
+    // approved Firebase project `rwqan-757` (the same approved target the
+    // TEST workflow publishes to). The production backend (`rwqan`) and any
+    // production host can never be a valid TEST target.
+    if (projectId !== DEPLOY_DEV_PROJECT_ID) {
+      blockers.push("بيئة الاختبار تتطلب مشروع rwqan-757 — يُرفض أي مشروع آخر.");
+    }
+    if (target.backendId?.trim() !== DEPLOY_DEV_BACKEND_ID) {
+      blockers.push("بيئة الاختبار تتطلب خدمة الاستضافة rwqan-backend — يُرفض أي خدمة أخرى.");
+    }
+    if (target.baseUrl) {
+      const productionHost = isProductionHost(target.baseUrl);
+      if (productionHost || target.backendId?.trim() === DEPLOY_PROD_BACKEND_ID) {
+        blockers.push("بيئة الاختبار لا تستهدف خدمة أو رابط الإنتاج rwqan — يُرفض.");
+      }
+    }
   } else if (isProductionProjectId(projectId)) {
     blockers.push("المشروع المستهدف هو مشروع الإنتاج — يُرفض النشر من بيئة الاختبار.");
-  } else if (projectId !== DEPLOY_DEV_PROJECT_ID) {
-    blockers.push("المشروع المستهدف غير معروف — يُسمح فقط بمشروع التطوير المعزول.");
   }
 
   if (!target.backendId?.trim()) {

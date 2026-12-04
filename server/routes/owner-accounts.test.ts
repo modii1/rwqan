@@ -9,6 +9,7 @@ import { firebaseService } from "../firebaseService";
 import { sendOwnerWhatsApp } from "../integrations/whatsapp";
 import { contactIdentityService } from "../services/ContactIdentityService";
 import { ownerAccountStore } from "../services/OwnerAccountStore";
+import { OwnerAccountOtpError } from "../services/OwnerAccountService";
 import ownerAccountRouter, {
   createOwnerAccountOtpSender,
   getOwnerAccountOtpSender,
@@ -144,6 +145,36 @@ test("owner account challenge and login verify endpoints expose only the safe co
     ownerAccountService.verifyLogin = originals.verifyLogin;
     firebaseService.getPropertyByNumber = originals.getProperty;
     contactIdentityService.revoke = originals.revoke;
+    await server.close();
+  }
+});
+
+test("login challenge exposes ACCOUNT_NOT_VERIFIED as HTTP 403 with the exact wire contract", async () => {
+  const originalIssueLogin = ownerAccountService.issueLogin;
+  (ownerAccountService as any).issueLogin = async () => {
+    throw new OwnerAccountOtpError(
+      "ACCOUNT_NOT_VERIFIED",
+      403,
+      "يتطلب حسابك التوثيق",
+    );
+  };
+  const server = await startRouter({});
+  try {
+    const response = await fetch(
+      `${server.baseUrl}/api/owner/account/login/challenge`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone: "0500000000" }),
+      },
+    );
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {
+      code: "ACCOUNT_NOT_VERIFIED",
+      error: "يتطلب حسابك التوثيق",
+    });
+  } finally {
+    ownerAccountService.issueLogin = originalIssueLogin;
     await server.close();
   }
 });
