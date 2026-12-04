@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { PriceDisplay } from "@/components/price-display";
 import { formatDiscount } from "@/lib/currency";
+import { normalizePackageFeatures } from "@/lib/package-features";
 import { Progress } from "@/components/ui/progress";
 import {
   Crown, CreditCard, Check, ChevronRight, Clock, Home,
@@ -2321,8 +2322,9 @@ export default function OwnerSubscriptionPage() {
                 const isSelected = selectedPackageId === pkg.id;
                 const isMultiProperty = packageMaxProperties > 1;
                 const isExpanded = expandedPackages.has(pkg.id);
-                const featuresToShow = isExpanded ? pkg.features : (pkg.features || []).slice(0, 4);
-                const hasMoreFeatures = (pkg.features?.length || 0) > 4;
+                const allFeatures = normalizePackageFeatures(pkg.features);
+                const featuresToShow = isExpanded ? allFeatures : allFeatures.slice(0, 4);
+                const hasMoreFeatures = allFeatures.length > 4;
 
                 return (
                   <div
@@ -2367,12 +2369,12 @@ export default function OwnerSubscriptionPage() {
                     {isPremiumSubscriptionType(pkg.type) && (
                       <Badge className="bg-[#c9951d] border-0 text-xs text-[#fbfaf9] mb-2">مميز</Badge>
                     )}
-                    {pkg.features && pkg.features.length > 0 && (
+                    {allFeatures.length > 0 && (
                       <div className="space-y-1 mt-2">
-                        {featuresToShow.map((f: string, i: number) => (
+                        {featuresToShow.map((f, i: number) => (
                           <div key={i} className="text-xs flex items-start gap-2">
                             <span className="text-[#434040] font-bold mt-0.5">✓</span>
-                            <span>{f}</span>
+                            <span>{f.text}</span>
                           </div>
                         ))}
                         {hasMoreFeatures && (
@@ -2392,7 +2394,7 @@ export default function OwnerSubscriptionPage() {
                             }}
                             className="text-xs text-[#c9951d] font-semibold hover:underline mt-1"
                           >
-                            {isExpanded ? 'عرض أقل' : `عرض المزيد (${pkg.features.length - 4}+)`}
+                            {isExpanded ? 'عرض أقل' : `عرض المزيد (${allFeatures.length - 4}+)`}
                           </button>
                         )}
                       </div>

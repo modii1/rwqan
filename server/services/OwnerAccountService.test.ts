@@ -303,16 +303,96 @@ test("owner account OTPs are purpose-bound and use the existing generic wording"
   assert.equal(verified.memberships[0]?.propertyNumber, "P-1");
 });
 
-test("unknown owner phones receive an indistinguishable rate-limited decoy without an outbound message", async () => {
+test("phone login for an unknown (unverified) owner is refused with no OTP and no WhatsApp", async () => {
   const { service, sent, store } = fixture();
+  await assert.rejects(
+    service.issueLogin({
+      phone: "0571234567",
+      ipAddress: "127.0.0.1",
+    }),
+    (error: unknown) =>
+      error instanceof OwnerAccountOtpError &&
+      error.code === "ACCOUNT_NOT_VERIFIED" &&
+      error.status === 403,
+  );
+  // No OTP message is sent and no challenge is created for an unverified owner.
+  assert.equal(sent.length, 0);
+  assert.equal(store.challenges.size, 0);
+});
+
+test("phone login for a disabled (not activated) owner is refused with no OTP and no WhatsApp", async () => {
+  const { service, sent, store } = fixture();
+  const timestamp = new Date(1_800_000_000_000).toISOString();
+  const disabled: OwnerAccount = {
+    id: "D".repeat(43),
+    schemaVersion: 1,
+    phoneSubject: service.phoneSubject("0571234567"),
+    authVersion: 1,
+    status: "disabled",
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    lastLoginAt: null,
+  };
+  store.accounts.set(disabled.id, disabled);
+  store.phoneIndexes.set(disabled.phoneSubject, disabled.id);
+
+  await assert.rejects(
+    service.issueLogin({
+      phone: "0571234567",
+      ipAddress: "127.0.0.1",
+    }),
+    (error: unknown) =>
+      error instanceof OwnerAccountOtpError &&
+      error.code === "ACCOUNT_NOT_VERIFIED" &&
+      error.status === 403,
+  );
+  assert.equal(sent.length, 0);
+  assert.equal(store.challenges.size, 0);
+});
+
+test("phone login for an active owner without any active property membership is refused without OTP", async () => {
+  const { service, sent, store } = fixture();
+  const timestamp = new Date(1_800_000_000_000).toISOString();
+  const account: OwnerAccount = {
+    id: "E".repeat(43),
+    schemaVersion: 1,
+    phoneSubject: service.phoneSubject("0551234567"),
+    authVersion: 1,
+    status: "active",
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    lastLoginAt: null,
+  };
+  store.accounts.set(account.id, account);
+  store.phoneIndexes.set(account.phoneSubject, account.id);
+
+  await assert.rejects(
+    service.issueLogin({
+      phone: "0551234567",
+      ipAddress: "127.0.0.1",
+    }),
+    (error: unknown) =>
+      error instanceof OwnerAccountOtpError &&
+      error.code === "ACCOUNT_NOT_VERIFIED" &&
+      error.status === 403,
+  );
+  assert.equal(sent.length, 0);
+  assert.equal(store.challenges.size, 0);
+});
+
+test("phone login for a verified active owner sends exactly one OTP through WhatsApp", async () => {
+  const { service, sent, store } = fixture();
+  const account = seedAccountWithPrimaryProperty(service, store);
+  store.phoneIndexes.set(account.phoneSubject, account.id);
+
   const challenge = await service.issueLogin({
-    phone: "0571234567",
+    phone: "0551234567",
     ipAddress: "127.0.0.1",
   });
   assert.match(challenge.challengeId, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(challenge.maskedPhone, "05••••4567");
   assert.equal(challenge.expiresInSeconds, 600);
-  assert.equal(sent.length, 0);
+  assert.equal(sent.length, 1);
   assert.equal(store.challenges.size, 1);
 });
 

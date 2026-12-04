@@ -2,6 +2,20 @@ name: Deploy LIVE Rollout
 
 on:
   workflow_dispatch:
+    inputs:
+      source:
+        description: "LIVE design source: OLD (main) or NEW (test/unified-gateway-ui-only). Defaults to OLD (legacy)."
+        required: false
+        default: "OLD"
+        type: choice
+        options:
+          - OLD
+          - NEW
+      expected_sha:
+        description: "Full 40-hex approved application SHA. Leave EMPTY for the legacy path (deploy the dispatched tip)."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -15,9 +29,53 @@ jobs:
   deploy-live:
     name: App Hosting LIVE rollout
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    # Production protection: when the repository defines a `live` environment
+    # with required reviewers, this job waits for that approval. It does NOT
+    # replace the ref/SHA guards below.
+    environment: live
+    # Hard guard: LIVE accepts ONLY the two approved design refs.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
 
     steps:
+      - name: Resolve approved target
+        id: approval
+        run: |
+          set -euo pipefail
+          SOURCE="${{ inputs.source }}"
+          EXPECTED="${{ inputs.expected_sha }}"
+          if [ -z "$SOURCE" ]; then SOURCE="OLD"; fi
+          if [ -z "$EXPECTED" ]; then
+            # LEGACY path (no inputs): only main may deploy, and the rollout
+            # uses the dispatched tip exactly as before.
+            if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+              echo "::error::legacy LIVE deploy must run on main only."
+              exit 1
+            fi
+            if [ "$SOURCE" != "OLD" ]; then
+              echo "::error::legacy LIVE deploy only supports OLD/main."
+              exit 1
+            fi
+            echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            echo "design_verified=false" >> "$GITHUB_OUTPUT"
+            echo "=== LEGACY LIVE: deploying ${{ github.sha }} from ${{ github.ref }} ==="
+            exit 0
+          fi
+          if ! echo "$EXPECTED" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::expected_sha must be a full 40-hex commit SHA."
+            exit 1
+          fi
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SOURCE" != "OLD" ]; then
+            echo "::error::main is the OLD design only."
+            exit 1
+          fi
+          if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
+            echo "::error::test/unified-gateway-ui-only is the NEW design only."
+            exit 1
+          fi
+          echo "commit=$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "design_verified=true" >> "$GITHUB_OUTPUT"
+          echo "=== DESIGN LIVE: $SOURCE from ${{ github.ref }} at $EXPECTED ==="
+
       - name: Check WIF configuration
         id: auth
         env:
@@ -31,7 +89,39 @@ jobs:
             exit 1
           fi
 
-      - name: Check out repository
+      # Design-aware path: verify the approved SHA belongs to the dispatched ref
+      # with FULL history, then build exactly that SHA.
+      - name: Check out dispatched ref for ancestry verification
+        if: steps.approval.outputs.design_verified == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Verify approved SHA belongs to the dispatched ref
+        if: steps.approval.outputs.design_verified == 'true'
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "${{ inputs.expected_sha }}^{commit}" 2>/dev/null; then
+            echo "::error::expected_sha is not present in the repository: ${{ inputs.expected_sha }}"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${{ inputs.expected_sha }}" "${{ github.sha }}"; then
+            echo "::error::approved SHA is not part of the dispatched ref (expected=${{ inputs.expected_sha }}, ref tip=${{ github.sha }})."
+            exit 1
+          fi
+          echo "=== Verified ${{ inputs.expected_sha }} is part of ${{ github.ref }} ==="
+
+      - name: Check out exact approved SHA
+        if: steps.approval.outputs.design_verified == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          fetch-depth: 1
+
+      # Legacy path: check out the dispatched ref exactly as before.
+      - name: Check out repository (legacy)
+        if: steps.approval.outputs.design_verified != 'true'
         uses: actions/checkout@v4
 
       - name: Authenticate to Google Cloud (WIF)
@@ -66,5 +156,5 @@ jobs:
       - name: Create App Hosting LIVE rollout
         run: |
           firebase -P rwqan-757 -c firebase.json apphosting:rollouts:create rwqan \
-            --git-commit ${{ github.sha }} \
+            --git-commit ${{ steps.approval.outputs.commit }} \
             --force
