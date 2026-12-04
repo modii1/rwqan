@@ -40,6 +40,11 @@ import type {
   dispatchLiveDesignDeployWorkflow,
   dispatchTestDeployWorkflow,
 } from "../../services/DeployGhWorkflowService";
+import { DEPLOY_GITHUB_TOKEN_ENV_KEY } from "../../services/GitHubAuthService";
+
+// Test-only credential shape. Never printed and never used against GitHub.
+process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] =
+  "test_token_" + "suite".repeat(8);
 import {
   getApprovedUploadBranch,
   type DeploySyncPreflight,
@@ -2410,6 +2415,123 @@ test("publish-only retry dispatches without running the sync again", async () =>
 
 
 // â”€â”€ Phase B: design-aware LIVE publish (OLD/NEW â†’ LIVE) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+test("TEST publish passes the explicit DEPLOY_GITHUB_TOKEN to dispatchTest", async () => {
+  const previous = process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  const token = "test_token_" + "a".repeat(24);
+  process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = token;
+  let received: Record<string, string | undefined> | null = null;
+  try {
+    const app = buildApp(new InMemoryDeploySystemStore(), {
+      runOldDesignSync: async () => designSyncResult(),
+      dispatchTest: (async (
+        _request: Record<string, unknown>,
+        environment?: Record<string, string | undefined>,
+      ) => {
+        received = environment ?? null;
+        return { kind: "accepted" } as never;
+      }) as never,
+    });
+    await withServer(app, async (base) => {
+      const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(received?.[DEPLOY_GITHUB_TOKEN_ENV_KEY], token);
+    });
+  } finally {
+    if (previous === undefined) delete process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+    else process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = previous;
+  }
+});
+
+test("LIVE publish passes the explicit DEPLOY_GITHUB_TOKEN to dispatchLiveDesign", async () => {
+  const previous = process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  const token = "test_token_" + "b".repeat(24);
+  process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = token;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  let received: Record<string, string | undefined> | null = null;
+  try {
+    const app = buildApp(liveStore, {
+      productionDeployEnabled: () => true,
+      dispatchLiveDesign: (async (
+        _request: Record<string, unknown>,
+        environment?: Record<string, string | undefined>,
+      ) => {
+        received = environment ?? null;
+        return {
+          kind: "accepted",
+          detail: "ok",
+          branch: "main",
+          commit: FAKE_SHA,
+          actionsUrl: "https://github.com/modii1/rwqan/actions/workflows/deploy-live.yml",
+        } as never;
+      }) as never,
+    });
+    await withServer(app, async (base) => {
+      const res = await fetch(`${base}/api/admin/deploy/releases`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          environment: "LIVE",
+          approve: true,
+          source: "OLD",
+          expectedSha: FAKE_SHA,
+        }),
+      });
+      assert.equal(res.status, 202);
+      assert.equal(received?.[DEPLOY_GITHUB_TOKEN_ENV_KEY], token);
+    });
+  } finally {
+    if (previous === undefined) delete process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+    else process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = previous;
+  }
+});
+
+test("missing GitHub auth does not call dispatch and returns a clear 409", async () => {
+  const env = process.env as Record<string, string | undefined>;
+  const previousToken = env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  const previousNodeEnv = env.NODE_ENV;
+  delete env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  env.NODE_ENV = "production";
+  let dispatched = 0;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  try {
+    const app = buildApp(liveStore, {
+      productionDeployEnabled: () => true,
+      dispatchLiveDesign: (async () => {
+        dispatched += 1;
+        return { kind: "accepted" } as never;
+      }) as never,
+    });
+    await withServer(app, async (base) => {
+      const res = await fetch(`${base}/api/admin/deploy/releases`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          environment: "LIVE",
+          approve: true,
+          source: "OLD",
+          expectedSha: FAKE_SHA,
+        }),
+      });
+      assert.equal(res.status, 409);
+      const body = await res.json();
+      assert.equal(body.code, "DEPLOY_GITHUB_AUTH_REQUIRED");
+      assert.match(body.error, /DEPLOY_GITHUB_TOKEN/);
+      assert.equal(dispatched, 0);
+    });
+  } finally {
+    if (previousToken === undefined) delete env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+    else env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = previousToken;
+    if (previousNodeEnv === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = previousNodeEnv;
+  }
+});
 
 test("LIVE publish without an explicit source is refused before dispatch or local preflight", async () => {
   let dispatched = 0;

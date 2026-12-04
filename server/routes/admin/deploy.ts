@@ -304,6 +304,19 @@ export function createAdminDeployRouter(
     return { ...process.env, [DEPLOY_GITHUB_TOKEN_ENV_KEY]: auth.token };
   };
 
+  const GITHUB_DISPATCH_AUTH_REQUIRED_REASON =
+    "تعذّر بدء عملية GitHub: لا يوجد DEPLOY_GITHUB_TOKEN ولا جلسة gh صالحة في بيئة التطوير.";
+  const hasGithubDispatchToken = (
+    environment: Record<string, string | undefined>,
+  ): boolean => Boolean(environment[DEPLOY_GITHUB_TOKEN_ENV_KEY]?.trim());
+  const githubDispatchEnvironment = async (): Promise<{
+    environment: Record<string, string | undefined>;
+    ready: boolean;
+  }> => {
+    const environment = await resolveStatusGithubEnv();
+    return { environment, ready: hasGithubDispatchToken(environment) };
+  };
+
   const router = Router();
 
   router.use("/api/admin/deploy", requireSameOrigin, requireAdmin);
@@ -504,13 +517,24 @@ export function createAdminDeployRouter(
           });
           return;
         }
-        const publish = await dispatchTest({
-          commit: sha,
-          cwd: repoRoot,
-          branch,
-          source: design,
-          expectedSha: sha,
-        });
+        const github = await githubDispatchEnvironment();
+        if (!github.ready) {
+          res.status(409).json({
+            code: "DEPLOY_GITHUB_AUTH_REQUIRED",
+            error: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+          });
+          return;
+        }
+        const publish = await dispatchTest(
+          {
+            commit: sha,
+            cwd: repoRoot,
+            branch,
+            source: design,
+            expectedSha: sha,
+          },
+          github.environment,
+        );
         res.json({ design, branch, retried: true, publish });
         return;
       }
@@ -573,23 +597,35 @@ export function createAdminDeployRouter(
       let publish: unknown = null;
       if (result.ok && result.pushed) {
         const sha = (result.pushedSha ?? result.commitSha ?? "").toLowerCase();
-        try {
-          publish = await dispatchTest({
-            commit: sha,
-            cwd: repoRoot,
-            branch,
-            source: design,
-            expectedSha: sha,
-          });
-        } catch (error) {
+        const github = await githubDispatchEnvironment();
+        if (!github.ready) {
           publish = {
             kind: "blocked",
-            stage: "target",
-            reason:
-              error instanceof Error
-                ? error.message
-                : "تعذّر إرسال طلب النشر إلى GitHub.",
+            stage: "auth",
+            reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
           };
+        } else {
+          try {
+            publish = await dispatchTest(
+              {
+                commit: sha,
+                cwd: repoRoot,
+                branch,
+                source: design,
+                expectedSha: sha,
+              },
+              github.environment,
+            );
+          } catch (error) {
+            publish = {
+              kind: "blocked",
+              stage: "target",
+              reason:
+                error instanceof Error
+                  ? error.message
+                  : "تعذّر إرسال طلب النشر إلى GitHub.",
+            };
+          }
         }
       }
 
@@ -1156,14 +1192,33 @@ export function createAdminDeployRouter(
         if (environment === "LIVE" && publishSource && publishExpectedSha) {
           const liveBranch =
             publishSource === "OLD" ? "main" : "test/unified-gateway-ui-only";
+          const github = await githubDispatchEnvironment();
+          if (!github.ready) {
+            await store.recordAudit({
+              action: "publish_failed",
+              environment,
+              result: "rejected",
+              reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+            });
+            res.status(409).json({
+              code: "DEPLOY_GITHUB_AUTH_REQUIRED",
+              error: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+              design: publishSource,
+              branch: liveBranch,
+            });
+            return;
+          }
           let liveDispatch;
           try {
-            liveDispatch = await dispatchLiveDesign({
-              commit: publishExpectedSha,
-              cwd: process.cwd(),
-              source: publishSource,
-              expectedSha: publishExpectedSha,
-            });
+            liveDispatch = await dispatchLiveDesign(
+              {
+                commit: publishExpectedSha,
+                cwd: process.cwd(),
+                source: publishSource,
+                expectedSha: publishExpectedSha,
+              },
+              github.environment,
+            );
           } catch (error) {
             await store.recordAudit({
               action: "publish_failed",
