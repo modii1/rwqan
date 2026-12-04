@@ -1,5 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  snapshotTagFor,
+  testedTagFor,
+  TEST_PUBLISH_APPROVED_OLD_SHA,
+  testPublishBranch,
+} from "../config/testPublishSources";
 
 /**
  * RWQAN DEPLOY — TEST & LIVE publish delegation to GitHub Actions (dispatch).
@@ -59,6 +65,15 @@ export interface GhWorkflowDispatchRequest {
   commit: string;
   /** Server working directory for the read-only `git ls-remote` probe. */
   cwd: string;
+  /** Optional branch override: when set, dispatches on this branch instead of
+   * the default TEST branch. Used for OLD→main publishing. The caller must
+   * have already validated source/branch match. */
+  branch?: string;
+  /** Selected TEST source (OLD/NEW); sent to the workflow as `inputs.source`. */
+  source?: "OLD" | "NEW";
+  /** Exact full SHA approved by the admin; sent as `inputs.expected_sha` and
+   * re-verified against the remote tip before dispatch. */
+  expectedSha?: string;
 }
 
 /** Input of the LIVE workflow dispatch delegation. */
@@ -325,6 +340,79 @@ async function readRemoteTipViaApi(
     return { tip: sha, status: 200 };
   } catch {
     return { tip: null, status: null };
+  }
+}
+
+/**
+ * READ-ONLY ancestry check: is `ancestor` part of `descendant`'s history?
+ * Uses GitHub's compare endpoint (`base...head`). Returns TRUE for `ahead` and
+ * `identical`, FALSE for `behind`/`diverged`, and NULL when it cannot be
+ * proven (the caller must fail closed).
+ */
+async function compareAncestryViaApi(
+  input: {
+    repository: string;
+    ancestor: string;
+    descendant: string;
+    token: string;
+  },
+  fetchImpl: typeof fetch,
+): Promise<boolean | null> {
+  try {
+    const response = await fetchImpl(
+      `${GH_API_BASE}/repos/${input.repository}/compare/${input.ancestor}...${input.descendant}`,
+      {
+        method: "GET",
+        headers: githubHeaders(input.token || null),
+        signal: AbortSignal.timeout(API_READ_TIMEOUT_MS),
+      },
+    );
+    if (response.status !== 200) return null;
+    const body = (await response.json()) as { status?: unknown };
+    if (body.status === "ahead" || body.status === "identical") return true;
+    if (body.status === "behind" || body.status === "diverged") return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * READ-ONLY: exact target of a lightweight Git tag via the GitHub API. The
+ * snapshot tags created by this app are lightweight, so `object.type` MUST be
+ * `commit`. Annotated tags or unreadable refs fail closed instead of being
+ * interpreted as a commit.
+ */
+async function readTagTargetViaApi(
+  repository: string,
+  tag: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<{ sha: string | null; status: number | null }> {
+  const url = `${GH_API_BASE}/repos/${repository}/git/ref/tags/${encodeURIComponent(tag)}`;
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: githubHeaders(token),
+      signal: AbortSignal.timeout(API_READ_TIMEOUT_MS),
+    });
+    if (response.status !== 200) {
+      return { sha: null, status: response.status };
+    }
+    const body = (await response.json()) as {
+      object?: { type?: unknown; sha?: unknown };
+    };
+    const objectType = typeof body?.object?.type === "string" ? body.object.type : "";
+    const sha =
+      typeof body?.object?.sha === "string"
+        ? body.object.sha.trim().toLowerCase()
+        : "";
+    if (objectType !== "commit" || !/^[0-9a-f]{40}$/.test(sha)) {
+      return { sha: null, status: null };
+    }
+    return { sha, status: 200 };
+  } catch {
+    return { sha: null, status: null };
   }
 }
 
@@ -615,6 +703,8 @@ async function postDispatch(
   dispatchDetail: string,
   commit: string,
   fetchImpl: typeof fetch,
+  /** Only TEST workflows define inputs; LIVE must receive `{ref}` only. */
+  inputs?: Record<string, string>,
 ): Promise<GhWorkflowDispatchResult> {
   const actionsUrl = `https://github.com/${config.repository}/actions/workflows/${config.workflowFile}`;
   const url = `${GH_API_BASE}/repos/${config.repository}/actions/workflows/${config.workflowFile}/dispatches`;
@@ -629,7 +719,10 @@ async function postDispatch(
         "Content-Type": "application/json",
         "User-Agent": "rwqan-deploy-bar",
       },
-      body: JSON.stringify({ ref: config.branch }),
+      body: JSON.stringify({
+        ref: config.branch,
+        ...(inputs ? { inputs } : {}),
+      }),
       signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
     });
   } catch {
@@ -680,12 +773,99 @@ export async function dispatchTestDeployWorkflow(
   fetchImpl: typeof fetch = fetch,
   readTipImpl: typeof readRemoteBranchHead = readRemoteBranchHead,
 ): Promise<GhWorkflowDispatchResult> {
-  const config = resolveGhConfig("TEST", environment);
-  if ("invalid" in config) {
+  // Branch override: when the caller requests OLD (main), dispatch on main;
+  // otherwise use the configured TEST branch (test/unified-gateway-ui-only).
+  const effectiveBranch = request.branch ?? DEPLOY_GH_TEST_BRANCH;
+
+  // Build an effective config with the possibly-overridden branch. The
+  // repository and workflow file stay the same for TEST; only the branch changes.
+  const config: ResolvedGhEnvConfig = {
+    repository: DEPLOY_GH_TEST_REPOSITORY,
+    branch: effectiveBranch,
+    workflowFile: DEPLOY_GH_TEST_WORKFLOW_FILE,
+    remoteName: DEPLOY_GH_TEST_REMOTE_NAME,
+  };
+
+  // Validate the effective config against safety patterns.
+  if (!GH_SANE_REPOSITORY_PATTERN.test(config.repository)) {
     return {
       kind: "blocked",
       stage: "target",
-      reason: `إعداد GitHub المطلوب غير متوفر: قيمة ${config.invalid} غير صالحة. التصحيح يتطلب تعديل إعدادات البيئة يدويًا.`,
+      reason: "إعداد GitHub المطلوب غير متوفر: قيمة المستودع غير صالحة.",
+    };
+  }
+  if (!GH_SANE_BRANCH_PATTERN.test(config.branch) || config.branch.includes("..")) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "إعداد GitHub المطلوب غير متوفر: قيمة الفرع غير صالحة.",
+    };
+  }
+  if (!GH_SANE_WORKFLOW_PATTERN.test(config.workflowFile)) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "إعداد GitHub المطلوب غير متوفر: قيمة ملف workflow غير صالحة.",
+    };
+  }
+  if (!GH_SANE_REMOTE_PATTERN.test(config.remoteName)) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "إعداد GitHub المطلوب غير متوفر: قيمة اسم remote غير صالحة.",
+    };
+  }
+  // HARD SEPARATION: TEST can only be dispatched on the approved TEST refs:
+  //   main                        → OLD (legacy, pinned SHA)
+  //   test/old-design             → OLD (design-first; main is never pushed)
+  //   test/unified-gateway-ui-only → NEW
+  // Any other branch — including master or any feature branch — is refused.
+  const allowedTestBranches = [
+    "main",
+    "test/old-design",
+    "test/unified-gateway-ui-only",
+  ] as const;
+  if (!allowedTestBranches.includes(config.branch as (typeof allowedTestBranches)[number])) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason:
+        "الفرع المطلوب غير مصرح به للنشر إلى TEST. الفروع المصرح بها: main أو test/old-design أو test/unified-gateway-ui-only فقط.",
+    };
+  }
+  // The requested source must match the requested branch. This is enforced
+  // again inside the workflow, so a mismatched pair can never deploy.
+  if (config.branch === "main" && request.source !== "OLD") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع main مخصص لمصدر OLD فقط — رُفض الطلب.",
+    };
+  }
+  if (config.branch === "test/old-design" && request.source !== "OLD") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع test/old-design مخصص لمصدر OLD فقط — رُفض الطلب.",
+    };
+  }
+  if (
+    config.branch === "test/unified-gateway-ui-only" &&
+    request.source !== "NEW"
+  ) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع test/unified-gateway-ui-only مخصص لمصدر NEW فقط — رُفض الطلب.",
+    };
+  }
+  // The approved SHA is mandatory and must be a full 40-hex commit.
+  const expectedSha = (request.expectedSha ?? request.commit).toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason: "SHA المعتمد مفقود أو غير صالح — يجب تمرير SHA كامل (40 خانة).",
     };
   }
 
@@ -737,14 +917,57 @@ export async function dispatchTestDeployWorkflow(
     }
     remoteTip = apiTip.tip;
   }
-  if (remoteTip !== request.commit.toLowerCase()) {
-    return {
-      kind: "blocked",
-      stage: "source",
-      reason:
-        `tip الفرع ${config.branch} على ${config.repository} لا يطابق الـcommit المعتمد ` +
-        `(${remoteTip.slice(0, 7)} ≠ ${request.commit.slice(0, 7)}) — رُفض الطلب حفاظًا عليه من نشر commit غير معتمد.`,
-    };
+  if (remoteTip !== expectedSha) {
+    // OLD is allowed to lag behind main: main also carries the workflow
+    // definition commit, which is NOT application code. The approved app SHA
+    // must still be part of main's history. NEW keeps the strict tip equality.
+    if (request.source !== "OLD") {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason:
+          `tip الفرع ${config.branch} على ${config.repository} لا يطابق الـSHA المعتمد ` +
+          `(${remoteTip.slice(0, 7)} ≠ ${expectedSha.slice(0, 7)}) — رُفض الطلب حفاظًا عليه من نشر commit غير معتمد.`,
+      };
+    }
+    // Legacy main keeps the static approved OLD SHA. The design-first TEST
+    // branch (test/old-design) is approved per-sync by the server (the exact
+    // pushed SHA), so it is validated by ancestry below instead of the static
+    // pin — a commit not contained in the dispatched ref still fails.
+    if (config.branch === "main" && expectedSha !== TEST_PUBLISH_APPROVED_OLD_SHA) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `SHA OLD غير مطابق للمعتمد (${TEST_PUBLISH_APPROVED_OLD_SHA.slice(0, 7)}) — رُفض الطلب.`,
+      };
+    }
+    const ancestry = await compareAncestryViaApi(
+      {
+        repository: config.repository,
+        ancestor: expectedSha,
+        descendant: remoteTip,
+        token,
+      },
+      fetchImpl,
+    );
+    if (ancestry === false) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason:
+          `SHA التطبيق المعتمد ${expectedSha.slice(0, 7)} ليس ضمن تاريخ الفرع ${config.branch} ` +
+          `(tip ${remoteTip.slice(0, 7)}) — رُفض الطلب حفاظًا عليه من نشر commit غير معتمد.`,
+      };
+    }
+    if (ancestry === null) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason:
+          "تعذّر التحقق من أن SHA التطبيق المعتمد ينتمي إلى الفرع (استعلام قراءة فقط) — " +
+          "رُفض الطلب بدلًا من افتراض صحته.",
+      };
+    }
   }
 
   // Duplicate-rollout prevention: refuse when this environment's workflow is
@@ -763,10 +986,17 @@ export async function dispatchTestDeployWorkflow(
   return postDispatch(
     config,
     token,
-    `أُرسل طلب النشر إلى GitHub (workflow_dispatch على ${config.workflowFile} للفرع ${config.branch}).` +
-      " سيُنشأ الـRollout من الفرع البعيد ويُدار من GitHub Actions — هذا الطلب لا يثبت نجاح النشر نفسه.",
-    remoteTip,
+    `أُرسل طلب النشر إلى GitHub (workflow_dispatch على ${config.workflowFile} للفرع ${config.branch})` +
+      ` للمصدر ${request.source ?? ""} والـSHA ${expectedSha.slice(0, 7)}.` +
+      " سيُنشأ الـRollout من الـSHA المعتمد ويُدار من GitHub Actions — هذا الطلب لا يثبت نجاح النشر نفسه.",
+    // The recorded source is the APPROVED application SHA — not the branch tip.
+    // For OLD, the tip may be a newer workflow-definition commit.
+    expectedSha,
     fetchImpl,
+    {
+      source: request.source ?? "",
+      expected_sha: expectedSha,
+    },
   );
 }
 
@@ -855,6 +1085,309 @@ export async function dispatchLiveDeployWorkflow(
   );
 }
 
+/**
+ * Design-aware LIVE dispatch: OLD → main, NEW → test/unified-gateway-ui-only.
+ * Sends `inputs.source` + `inputs.expected_sha`; the workflow validates them and
+ * rolls out exactly that SHA. The legacy `dispatchLiveDeployWorkflow` (no
+ * inputs, main tip) remains untouched.
+ */
+export interface GhLiveDesignDispatchRequest {
+  commit: string;
+  cwd: string;
+  source: "OLD" | "NEW";
+  expectedSha: string;
+}
+
+export async function dispatchLiveDesignDeployWorkflow(
+  request: GhLiveDesignDispatchRequest,
+  environment: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  readTipImpl: typeof readRemoteBranchHead = readRemoteBranchHead,
+): Promise<GhWorkflowDispatchResult> {
+  const branch =
+    request.source === "OLD" ? DEPLOY_GH_LIVE_BRANCH : DEPLOY_GH_TEST_BRANCH;
+  const config: ResolvedGhEnvConfig = {
+    repository: DEPLOY_GH_LIVE_REPOSITORY,
+    branch,
+    workflowFile: DEPLOY_GH_LIVE_WORKFLOW_FILE,
+    remoteName: DEPLOY_GH_LIVE_REMOTE_NAME,
+  };
+
+  if (!GH_SANE_REPOSITORY_PATTERN.test(config.repository)) {
+    return { kind: "blocked", stage: "target", reason: "إعداد GitHub المطلوب غير متوفر: قيمة المستودع غير صالحة." };
+  }
+  if (!GH_SANE_BRANCH_PATTERN.test(branch) || branch.includes("..")) {
+    return { kind: "blocked", stage: "target", reason: "إعداد GitHub المطلوب غير متوفر: قيمة الفرع غير صالحة." };
+  }
+  if (!GH_SANE_WORKFLOW_PATTERN.test(config.workflowFile)) {
+    return { kind: "blocked", stage: "target", reason: "إعداد GitHub المطلوب غير متوفر: قيمة ملف workflow غير صالحة." };
+  }
+  if (branch !== DEPLOY_GH_LIVE_BRANCH && branch !== DEPLOY_GH_TEST_BRANCH) {
+    return { kind: "blocked", stage: "target", reason: "الفرع المطلوب غير مصرح به لنشر LIVE." };
+  }
+  if (branch === DEPLOY_GH_LIVE_BRANCH && request.source !== "OLD") {
+    return { kind: "blocked", stage: "target", reason: "الفرع main مخصص لمصدر OLD فقط — رُفض الطلب." };
+  }
+  if (branch === DEPLOY_GH_TEST_BRANCH && request.source !== "NEW") {
+    return { kind: "blocked", stage: "target", reason: "الفرع test/unified-gateway-ui-only مخصص لمصدر NEW فقط — رُفض الطلب." };
+  }
+
+  const expectedSha = request.expectedSha.toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason: "SHA المعتمد مفقود أو غير صالح — يجب تمرير SHA كامل (40 خانة).",
+    };
+  }
+
+  const token = environment[DEPLOY_GH_TOKEN_ENV_KEY]?.trim() ?? "";
+  if (!token) {
+    return {
+      kind: "blocked",
+      stage: "auth",
+      reason:
+        "إعداد GitHub المطلوب غير متوفر: لا يوجد رمز وصول GitHub (" +
+        DEPLOY_GH_TOKEN_ENV_KEY +
+        ") في إعدادات الخادم لاستدعاء GitHub API. لا يُنشئ التطبيق أي رمز تلقائيًا — يجب أن يوفّره المشرف بصلاحية actions:write على " +
+        config.repository +
+        ".",
+    };
+  }
+
+  // Read the real remote tip (never guessed).
+  const tip = await readTipImpl({
+    cwd: request.cwd,
+    remoteName: config.remoteName,
+    branch,
+  });
+  let remoteTip = tip.tip;
+  if (!remoteTip) {
+    const apiTip = await readRemoteTipViaApi(
+      { repository: config.repository, branch, token },
+      fetchImpl,
+    );
+    if (!apiTip.tip) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `تعذّر قراءة الفرع ${branch} من GitHub (قراءة فقط) — رُفض الطلب بدلًا من افتراض SHA.`,
+      };
+    }
+    remoteTip = apiTip.tip;
+  }
+  if (remoteTip !== expectedSha) {
+    // OLD/main may legitimately carry a NEWER workflow commit; the approved app
+    // SHA must still be part of main's history. NEW requires exact equality.
+    if (branch !== DEPLOY_GH_LIVE_BRANCH) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `tip الفرع ${branch} لا يطابق الـSHA المعتمد (${remoteTip.slice(0, 7)} ≠ ${expectedSha.slice(0, 7)}) — رُفض الطلب.`,
+      };
+    }
+    const ancestry = await compareAncestryViaApi(
+      { repository: config.repository, ancestor: expectedSha, descendant: remoteTip, token },
+      fetchImpl,
+    );
+    if (ancestry !== true) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason: `SHA المعتمد ${expectedSha.slice(0, 7)} ليس ضمن تاريخ ${branch} — رُفض الطلب.`,
+      };
+    }
+  }
+
+  const runningNow = await fetchLatestRunState("LIVE", config, token, fetchImpl);
+  if (runningNow.state === "running") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: `يوجد تحديث قيد التنفيذ الآن على الموقع الرسمي (${branch}) — انتظر اكتماله قبل طلب تحديث آخر.`,
+    };
+  }
+
+  return postDispatch(
+    config,
+    token,
+    `أُرسل طلب نشر الموقع الرسمي (${request.source}) من الفرع ${branch} عند الـSHA ${expectedSha.slice(0, 7)}.` +
+      " سيُنشأ الـRollout من نفس الـSHA عبر GitHub Actions — هذا الطلب لا يثبت نجاح النشر نفسه.",
+    expectedSha,
+    fetchImpl,
+    { source: request.source, expected_sha: expectedSha },
+  );
+}
+
+/**
+ * Design-aware snapshot dispatch. This is the ONLY path used by the deploy bar
+ * after the snapshot fix: both TEST and LIVE receive the same immutable
+ * `expected_sha` and the workflows verify the design-scoped snapshot tag.
+ * LIVE additionally requires the tested tag created by TEST after success.
+ */
+export interface GhSnapshotDispatchRequest {
+  environment: "TEST" | "LIVE";
+  source: "OLD" | "NEW";
+  expectedSha: string;
+  cwd: string;
+}
+
+export async function dispatchSnapshotDeployWorkflow(
+  request: GhSnapshotDispatchRequest,
+  environment: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<GhWorkflowDispatchResult> {
+  const expectedSha = request.expectedSha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason: "SHA المعتمد مفقود أو غير صالح — يجب تمرير SHA كامل (40 خانة).",
+    };
+  }
+  const branch =
+    request.environment === "LIVE"
+      ? request.source === "OLD"
+        ? DEPLOY_GH_LIVE_BRANCH
+        : DEPLOY_GH_TEST_BRANCH
+      : request.source === "OLD"
+        ? "test/old-design"
+        : DEPLOY_GH_TEST_BRANCH;
+  const workflowFile =
+    request.environment === "LIVE"
+      ? DEPLOY_GH_LIVE_WORKFLOW_FILE
+      : DEPLOY_GH_TEST_WORKFLOW_FILE;
+  const config: ResolvedGhEnvConfig = {
+    repository:
+      request.environment === "LIVE"
+        ? DEPLOY_GH_LIVE_REPOSITORY
+        : DEPLOY_GH_TEST_REPOSITORY,
+    branch,
+    workflowFile,
+    remoteName: DEPLOY_GH_LIVE_REMOTE_NAME,
+  };
+
+  if (!GH_SANE_BRANCH_PATTERN.test(branch) || branch.includes("..")) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع المطلوب غير صالح لنشر Snapshot.",
+    };
+  }
+  if (
+    request.environment === "TEST" &&
+    branch !== "test/old-design" &&
+    branch !== DEPLOY_GH_TEST_BRANCH
+  ) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "فرع TEST غير مصرح به لنشر Snapshot.",
+    };
+  }
+  if (
+    request.environment === "LIVE" &&
+    branch !== DEPLOY_GH_LIVE_BRANCH &&
+    branch !== DEPLOY_GH_TEST_BRANCH
+  ) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "فرع LIVE غير مصرح به لنشر Snapshot.",
+    };
+  }
+  if (request.environment === "LIVE" && branch === DEPLOY_GH_LIVE_BRANCH && request.source !== "OLD") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع main مخصص لمصدر OLD فقط — رُفض الطلب.",
+    };
+  }
+  if (branch === DEPLOY_GH_TEST_BRANCH && request.source !== "NEW") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع test/unified-gateway-ui-only مخصص لمصدر NEW فقط — رُفض الطلب.",
+    };
+  }
+
+  const token = environment[DEPLOY_GH_TOKEN_ENV_KEY]?.trim() ?? "";
+  if (!token) {
+    return {
+      kind: "blocked",
+      stage: "auth",
+      reason:
+        "إعداد GitHub المطلوب غير متوفر: لا يوجد رمز وصول GitHub (" +
+        DEPLOY_GH_TOKEN_ENV_KEY +
+        ") في إعدادات الخادم لاستدعاء GitHub API. لا يُنشئ التطبيق أي رمز تلقائيًا — يجب أن يوفّره المشرف بصلاحية actions:write على " +
+        config.repository +
+        ".",
+    };
+  }
+
+  const snapshotTag = snapshotTagFor(request.source, expectedSha);
+  const snapshotTarget = await readTagTargetViaApi(
+    config.repository,
+    snapshotTag,
+    token,
+    fetchImpl,
+  );
+  if (snapshotTarget.sha !== expectedSha) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason:
+        `Snapshot ${expectedSha.slice(0, 7)} غير محفوظ أو لا يطابق الوسم ${snapshotTag} — ` +
+        "احفظ Snapshot أولًا، ولن يُستخدم SHA قديم بدلًا منه.",
+    };
+  }
+
+  if (request.environment === "LIVE") {
+    const testedTag = testedTagFor(request.source, expectedSha);
+    const testedTarget = await readTagTargetViaApi(
+      config.repository,
+      testedTag,
+      token,
+      fetchImpl,
+    );
+    if (testedTarget.sha !== expectedSha) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason:
+          `لم يثبت نجاح Snapshot ${expectedSha.slice(0, 7)} على TEST (الوسم ${testedTag} غير موجود أو لا يطابقه) — ` +
+          "اختبر نفس الـSHA على TEST أولًا.",
+      };
+    }
+  }
+
+  const runningNow = await fetchLatestRunState(
+    request.environment,
+    config,
+    token,
+    fetchImpl,
+  );
+  if (runningNow.state === "running") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason:
+        `يوجد تحديث قيد التنفيذ الآن على ${environmentLabel(request.environment)} ` +
+        `(فرع ${config.branch}) — انتظر اكتماله قبل طلب تحديث آخر.`,
+    };
+  }
+
+  return postDispatch(
+    config,
+    token,
+    `أُرسل طلب نشر Snapshot ${expectedSha.slice(0, 7)} (${request.source}) إلى ${environmentLabel(request.environment)} ` +
+      `عبر ${config.workflowFile} على الفرع ${config.branch}. سيُستخدم نفس الـSHA في الـRollout؛ هذا الطلب لا يثبت اكتمال النشر.`,
+    expectedSha,
+    fetchImpl,
+    { source: request.source, expected_sha: expectedSha },
+  );
+}
+
 /** Public read-only status shape used by the admin status endpoint. */
 export interface DeployRunStatus {
   state: "running" | "success" | "failed" | "none" | "unknown";
@@ -931,4 +1464,383 @@ export async function readDeployWorkflowRunStatus(
     anonymousStatusCache.set(cacheKey, { value: status, readAtMs: Date.now() });
   }
   return status;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* TEST source snapshot (read-only preview used by the deploy bar)      */
+/* ------------------------------------------------------------------ */
+
+export interface TestSourceSnapshot {
+  source: "OLD" | "NEW";
+  branch: string;
+  /** The SHA that will actually be deployed (OLD = approved app SHA; NEW = tip). */
+  sha: string | null;
+  shortSha: string | null;
+  /** Current branch tip (may be newer than `sha` for OLD). */
+  branchTipSha: string | null;
+  committedAt: string | null;
+  subject: string | null;
+  design: "old" | "new" | "unknown";
+  markers: Record<string, boolean | null>;
+  available: boolean;
+  /** OLD only: the approved application SHA. */
+  approvedSha?: string;
+  /** OLD only: TRUE when the approved SHA is part of the branch history. */
+  matchesApproved?: boolean;
+  reason?: string;
+}
+
+/**
+ * Files that exist ONLY in the NEW redesign. Their presence/absence in a
+ * commit tree is a deterministic, non-secret fingerprint of the design.
+ */
+const NEW_DESIGN_MARKERS = [
+  "src/components/feature-icon.tsx",
+  "shared/platformFonts.ts",
+  "shared/packageIcons.ts",
+  "src/components/owner/owner-ui.tsx",
+] as const;
+
+async function readLocalGit(
+  cwd: string,
+  args: string[],
+): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
+      timeout: 15_000,
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return (stdout ?? "").trim();
+  } catch {
+    return null;
+  }
+}
+
+async function readLocalCommitMeta(
+  cwd: string,
+  sha: string,
+): Promise<{ committedAt: string; subject: string } | null> {
+  const exists = await readLocalGit(cwd, ["cat-file", "-e", sha + "^{commit}"]);
+  if (exists === null) return null;
+  const out = await readLocalGit(cwd, [
+    "log",
+    "-1",
+    "--format=%cI%n%s",
+    sha,
+  ]);
+  if (!out) return null;
+  const [committedAt, ...rest] = out.split("\n");
+  return {
+    committedAt: committedAt || "",
+    subject: rest.join(" ").trim(),
+  };
+}
+
+async function readLocalMarkers(
+  cwd: string,
+  sha: string,
+): Promise<Record<string, boolean> | null> {
+  const out = await readLocalGit(cwd, [
+    "ls-tree",
+    "-r",
+    "--name-only",
+    sha,
+  ]);
+  if (out === null) return null;
+  const paths = new Set(out.split(/\r?\n/));
+  const markers: Record<string, boolean> = {};
+  for (const marker of NEW_DESIGN_MARKERS) {
+    markers[marker] = paths.has(marker);
+  }
+  return markers;
+}
+
+async function readLocalAncestry(
+  cwd: string,
+  ancestor: string,
+  descendant: string,
+): Promise<boolean | null> {
+  const hasDescendant = await readLocalGit(cwd, [
+    "cat-file",
+    "-e",
+    descendant + "^{commit}",
+  ]);
+  if (hasDescendant === null) return null;
+  const hasAncestor = await readLocalGit(cwd, [
+    "cat-file",
+    "-e",
+    ancestor + "^{commit}",
+  ]);
+  if (hasAncestor === null) return null;
+  try {
+    await execFileAsync(
+      "git",
+      ["-C", cwd, "merge-base", "--is-ancestor", ancestor, descendant],
+      { timeout: 15_000, windowsHide: true },
+    );
+    return true;
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 1) return false;
+    return null;
+  }
+}
+
+async function isAncestorOnBranch(
+  cwd: string,
+  repository: string,
+  ancestor: string,
+  descendant: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<boolean | null> {
+  if (ancestor === descendant) return true;
+  const local = await readLocalAncestry(cwd, ancestor, descendant);
+  if (local !== null) return local;
+  return compareAncestryViaApi(
+    { repository, ancestor, descendant, token },
+    fetchImpl,
+  );
+}
+
+async function readApiCommitMeta(
+  repository: string,
+  sha: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<{ committedAt: string; subject: string } | null> {
+  try {
+    const response = await fetchImpl(
+      GH_API_BASE + "/repos/" + repository + "/commits/" + sha,
+      {
+        method: "GET",
+        headers: githubHeaders(token || null),
+        signal: AbortSignal.timeout(API_READ_TIMEOUT_MS),
+      },
+    );
+    if (response.status !== 200) return null;
+    const body = (await response.json()) as {
+      commit?: { author?: { date?: unknown }; message?: unknown };
+    };
+    const date =
+      typeof body?.commit?.author?.date === "string"
+        ? body.commit.author.date
+        : "";
+    const message =
+      typeof body?.commit?.message === "string" ? body.commit.message : "";
+    return {
+      committedAt: date,
+      subject: message.split(/\r?\n/)[0].trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readApiMarker(
+  repository: string,
+  path: string,
+  sha: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<boolean | null> {
+  try {
+    const response = await fetchImpl(
+      GH_API_BASE +
+        "/repos/" +
+        repository +
+        "/contents/" +
+        path +
+        "?ref=" +
+        encodeURIComponent(sha),
+      {
+        method: "GET",
+        headers: githubHeaders(token || null),
+        signal: AbortSignal.timeout(API_READ_TIMEOUT_MS),
+      },
+    );
+    if (response.status === 200) return true;
+    if (response.status === 404) return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function readCommitFingerprint(
+  cwd: string,
+  repository: string,
+  sha: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<{
+  meta: { committedAt: string; subject: string } | null;
+  markers: Record<string, boolean | null>;
+  design: "old" | "new" | "unknown";
+}> {
+  const emptyMarkers: Record<string, boolean | null> = {};
+  for (const marker of NEW_DESIGN_MARKERS) emptyMarkers[marker] = null;
+
+  let meta = await readLocalCommitMeta(cwd, sha);
+  if (!meta) {
+    meta = await readApiCommitMeta(repository, sha, token, fetchImpl);
+  }
+
+  const localMarkers = await readLocalMarkers(cwd, sha);
+  let markers: Record<string, boolean | null> = emptyMarkers;
+  if (localMarkers) {
+    markers = { ...localMarkers };
+  } else {
+    const results = await Promise.all(
+      NEW_DESIGN_MARKERS.map((marker) =>
+        readApiMarker(repository, marker, sha, token, fetchImpl),
+      ),
+    );
+    const next: Record<string, boolean | null> = {};
+    NEW_DESIGN_MARKERS.forEach((marker, index) => {
+      next[marker] = results[index];
+    });
+    markers = next;
+  }
+
+  const values = Object.values(markers);
+  const unresolved = values.some((value) => value === null);
+  const present = values.filter((value) => value === true).length;
+  const design: "old" | "new" | "unknown" = unresolved
+    ? "unknown"
+    : present === 0
+      ? "old"
+      : present >= 2
+        ? "new"
+        : "unknown";
+
+  return { meta, markers, design };
+}
+
+/**
+ * Read-only snapshot of one TEST source.
+ *
+ * - NEW: 'sha' is the branch tip (the approved NEW SHA at preview time).
+ * - OLD: 'sha' is ALWAYS the pinned application SHA; 'branchTipSha' exposes the
+ *   current main tip, which may be newer because it also contains the workflow
+ *   definition commit. 'matchesApproved' proves the pinned SHA is on main.
+ *
+ * Never writes, never trusts a local HEAD, and never returns secrets.
+ */
+export async function readTestSourceSnapshot(
+  source: "OLD" | "NEW",
+  environment: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  readTipImpl: typeof readRemoteBranchHead = readRemoteBranchHead,
+  cwd: string = process.cwd(),
+): Promise<TestSourceSnapshot> {
+  const branch = testPublishBranch(source);
+  const repository = DEPLOY_GH_TEST_REPOSITORY;
+  const token = environment[DEPLOY_GH_TOKEN_ENV_KEY]?.trim() ?? "";
+
+  const tip = await readTipImpl({
+    cwd,
+    remoteName: DEPLOY_GH_TEST_REMOTE_NAME,
+    branch,
+  });
+  let branchTip = tip.tip;
+  if (!branchTip) {
+    const apiTip = await readRemoteTipViaApi(
+      { repository, branch, token },
+      fetchImpl,
+    );
+    branchTip = apiTip.tip;
+  }
+  if (!branchTip) {
+    return {
+      source,
+      branch,
+      sha: null,
+      shortSha: null,
+      branchTipSha: null,
+      committedAt: null,
+      subject: null,
+      design: "unknown",
+      markers: {},
+      available: false,
+      reason:
+        "تعذّر قراءة SHA الفرع من GitHub (استعلام قراءة فقط) — لن يُسمح بالنشر.",
+    };
+  }
+  const branchTipSha = branchTip.toLowerCase();
+
+  if (source === "NEW") {
+    const fingerprint = await readCommitFingerprint(
+      cwd,
+      repository,
+      branchTipSha,
+      token,
+      fetchImpl,
+    );
+    return {
+      source,
+      branch,
+      sha: branchTipSha,
+      shortSha: branchTipSha.slice(0, 7),
+      branchTipSha,
+      committedAt: fingerprint.meta?.committedAt ?? null,
+      subject: fingerprint.meta?.subject ?? null,
+      design: fingerprint.design,
+      markers: fingerprint.markers,
+      available: true,
+      ...(fingerprint.design === "unknown"
+        ? {
+            reason:
+              "تعذّر إثبات بصمة التصميم لهذا الـcommit — لن يُسمح بالنشر حتى تتضح.",
+          }
+        : {}),
+    };
+  }
+
+  // OLD: deploy the pinned application SHA, not the (possibly newer) main tip.
+  const appSha = TEST_PUBLISH_APPROVED_OLD_SHA;
+  const fingerprint = await readCommitFingerprint(
+    cwd,
+    repository,
+    appSha,
+    token,
+    fetchImpl,
+  );
+  const onBranch = await isAncestorOnBranch(
+    cwd,
+    repository,
+    appSha,
+    branchTipSha,
+    token,
+    fetchImpl,
+  );
+  const available = fingerprint.meta !== null;
+  let reason: string | undefined;
+  if (!available) {
+    reason = "تعذّر قراءة commit التطبيق المعتمد لـOLD — لن يُسمح بالنشر.";
+  } else if (onBranch === false) {
+    reason = `SHA التطبيق المعتمد ${appSha.slice(0, 7)} ليس ضمن تاريخ الفرع ${branch}.`;
+  } else if (onBranch === null) {
+    reason = `تعذّر التحقق من أن SHA التطبيق المعتمد ينتمي إلى ${branch}.`;
+  } else if (fingerprint.design !== "old") {
+    reason = `بصمة التصميم للـSHA المعتمد هي ${fingerprint.design} وليست التصميم القديم.`;
+  }
+
+  return {
+    source,
+    branch,
+    sha: appSha,
+    shortSha: appSha.slice(0, 7),
+    branchTipSha,
+    committedAt: fingerprint.meta?.committedAt ?? null,
+    subject: fingerprint.meta?.subject ?? null,
+    design: fingerprint.design,
+    markers: fingerprint.markers,
+    available,
+    approvedSha: TEST_PUBLISH_APPROVED_OLD_SHA,
+    matchesApproved: onBranch === true,
+    ...(reason ? { reason } : {}),
+  };
 }

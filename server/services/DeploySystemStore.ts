@@ -42,7 +42,7 @@ import { RWQAN_STABLE_BASELINE, buildRollbackReadiness } from "../config/stableB
  */
 
 export const DEPLOY_SOURCE_REPO_URL = "https://github.com/modii1/rwqan.git";
-export const DEPLOY_DEV_TARGET = "rwqan-sa-dev";
+export const DEPLOY_DEV_TARGET = "rwqan-757";
 
 export const DEPLOY_PERSISTENCE_NOTICE_PERSISTENT =
   "السجل دائم في Firestore DEV (rwqan-sa-dev)؛ تبقى الإصدارات وعمليات التدقيق بعد إعادة التشغيل.";

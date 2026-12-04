@@ -40,7 +40,7 @@ function release(overrides: Partial<DeployRelease> = {}): DeployRelease {
     savedToGit: false,
     deployed: false,
     simulated: true,
-    deployTarget: "rwqan-sa-dev",
+    deployTarget: "rwqan-757",
     error: null,
     ...overrides,
   };

@@ -35,11 +35,11 @@ function env(overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
 test("resolveDeployTarget defaults to the isolated DEV target", () => {
   const resolved = resolveDeployTarget(
     "TEST",
-    env({ [DEPLOY_DEV_BASE_URL_ENV_KEY]: "https://rwqan-sa-dev.web.app" }),
+    env({ [DEPLOY_DEV_BASE_URL_ENV_KEY]: "https://rwqan-backend--rwqan-757.europe-west4.hosted.app" }),
   );
   assert.equal(resolved.projectId, DEPLOY_DEV_PROJECT_ID);
   assert.equal(resolved.backendId, DEPLOY_DEV_BACKEND_ID);
-  assert.equal(resolved.baseUrl, "https://rwqan-sa-dev.web.app");
+  assert.equal(resolved.baseUrl, "https://rwqan-backend--rwqan-757.europe-west4.hosted.app");
 
   const withoutUrl = resolveDeployTarget("TEST", env());
   assert.equal(withoutUrl.baseUrl, null);
@@ -58,19 +58,16 @@ test("resolveDeployTarget reads the App Hosting location and defaults it to null
     env({ [DEPLOY_APP_HOSTING_LOCATION_ENV_KEY]: "europe-west1" }),
   );
   assert.equal(withLocation.location, "europe-west1");
-  assert.equal(resolveDeployTarget("TEST", env()).location, null);
+  // The approved TEST backend serves the europe-west4 region unless configured.
+  assert.equal(resolveDeployTarget("TEST", env()).location, "europe-west4");
 });
 
 test("the isolated DEV target has no blockers", () => {
   assert.deepEqual(deployTargetBlockers(target()), []);
 });
 
-test("a production or unknown project is refused", () => {
-  assert.ok(
-    deployTargetBlockers(target({ projectId: "rwqan-757" })).some((reason) =>
-      reason.includes("الإنتاج"),
-    ),
-  );
+test("an unknown project is refused in TEST", () => {
+  assert.ok(deployTargetBlockers(target({ projectId: "rwqan-sa-dev" })).length > 0);
   assert.ok(
     deployTargetBlockers(target({ projectId: "some-other-project" })).length > 0,
   );

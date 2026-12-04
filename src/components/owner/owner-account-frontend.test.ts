@@ -50,6 +50,14 @@ test("adding a property requires an explicit confirmation of the exact target nu
   assert.match(accountManagerSource, /CHALLENGE_CONTEXT_INVALID/);
 });
 
+test("the phone login shows the verification guidance for ACCOUNT_NOT_VERIFIED instead of a generic error", () => {
+  assert.match(accountLoginSource, /ACCOUNT_NOT_VERIFIED/);
+  assert.match(accountLoginSource, /owner-account-requires-verification/);
+  assert.match(accountLoginSource, /يتطلب حسابك التوثيق/);
+  assert.match(accountLoginSource, /يمكنك الدخول باستخدام رقم العقار/);
+  assert.match(accountLoginSource, /onUsePropertyLogin/);
+});
+
 test("the owner account dialog is constrained to the mobile viewport and has accessible controls", () => {
   assert.match(accountManagerSource, /max-h-\[calc\(100svh-1\.5rem\)\]/);
   assert.match(accountManagerSource, /w-\[calc\(100%-1\.5rem\)\]/);
