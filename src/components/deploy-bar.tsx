@@ -91,6 +91,16 @@ interface TestSourceInfo {
   reason?: string;
   approvedSha?: string;
   matchesApproved?: boolean;
+  /** Immutable LOCAL snapshot identity used by BOTH TEST and LIVE. */
+  snapshotSha?: string | null;
+  snapshotTag?: string | null;
+  testedTag?: string | null;
+  snapshotSaved?: boolean;
+  tested?: boolean;
+  snapshotBaseSha?: string | null;
+  changeCount?: number;
+  excludedCount?: number;
+  blockedCount?: number;
 }
 interface TestSourcesResponse {
   approvedOldSha: string;
@@ -188,9 +198,9 @@ const SYNC_STAGES: { key: DeployUploadStage; label: string }[] = [
   { key: "changes", label: "اكتشاف التحديثات" },
   { key: "checks", label: "تشغيل الفحوص والاختبارات" },
   { key: "build", label: "بناء LIVE" },
-  { key: "commit", label: "إنشاء Commit" },
-  { key: "push", label: "Push إلى GitHub" },
-  { key: "verify", label: "التحقق من Commit" },
+  { key: "commit", label: "حفظ Snapshot" },
+  { key: "push", label: "رفع Snapshot إلى GitHub" },
+  { key: "verify", label: "التحقق من Snapshot" },
 ];
 
 const UPLOAD_STAGE_STATUS_LABEL: Record<DeployUploadStageStatus, string> = {
@@ -576,6 +586,14 @@ export function DeployBar() {
     if (visible && isDevOrTest) void loadTestSources();
   }, [visible, isDevOrTest, loadTestSources]);
 
+  // After TEST succeeds, refresh the snapshot preview so the SAME SHA shows
+  // "TEST ✓" and LIVE can consume it. No dispatch happens here.
+  useEffect(() => {
+    if (publishRunStatus?.environment === "TEST" && runState === "success") {
+      void loadTestSources();
+    }
+  }, [publishRunStatus?.environment, runState, loadTestSources]);
+
   const selectTestSource = useCallback(
     async (source: "OLD" | "NEW") => {
       setTestPublishSource(source);
@@ -590,41 +608,18 @@ export function DeployBar() {
         return;
       }
       const info = data.sources[source];
-      if (!info?.available || !info.sha) {
+      const snapshotSha = info?.snapshotSha ?? info?.sha ?? null;
+      if (!info?.available || !snapshotSha) {
         toast({
-          title: `تعذّر التحقق من ${source}`,
-          description: info?.reason ?? "لا يوجد SHA موثّق لهذا المصدر.",
+          title: `تعذّر بناء Snapshot لـ${source}`,
+          description:
+            info?.reason ??
+            "لم يُنتج العمل المحلي Snapshot صالحًا. لم يتم اختيار أي SHA قديم.",
           variant: "destructive",
         });
         return;
       }
-      if (source === "OLD") {
-        if (!info.matchesApproved) {
-          toast({
-            title: "OLD/main لا يطابق SHA المعتمد",
-            description: `المعتمد ${data.approvedOldSha.slice(0, 7)} وtip الحالي ${info.shortSha ?? "غير معروف"} — لن يُنشر.`,
-            variant: "destructive",
-          });
-          return;
-        }
-        if (info.design !== "old") {
-          toast({
-            title: "تعذّر إثبات أن main هو التصميم القديم",
-            description: `بصمة التصميم: ${info.design} — لن يُنشر.`,
-            variant: "destructive",
-          });
-          return;
-        }
-      }
-      if (source === "NEW" && info.design !== "new") {
-        toast({
-          title: "تعذّر إثبات أن الفرع هو التصميم الجديد",
-          description: `بصمة التصميم: ${info.design} — لن يُنشر.`,
-          variant: "destructive",
-        });
-        return;
-      }
-      setTestExpectedSha(info.sha);
+      setTestExpectedSha(snapshotSha);
     },
     [loadTestSources, toast],
   );
@@ -637,6 +632,7 @@ export function DeployBar() {
         environment: input.environment,
         source: input.source,
         expectedSha: input.expectedSha,
+        snapshot: true,
       });
       return res.json() as Promise<{
         release?: DeployRelease;
@@ -646,6 +642,7 @@ export function DeployBar() {
         branch?: string;
         commit?: string;
         via?: string;
+        environment?: "TEST" | "LIVE";
         worktree?: "clean" | "dirty" | "unknown";
         localChangesIgnored?: boolean;
       }>;
@@ -657,7 +654,8 @@ export function DeployBar() {
       if (result.code === "DEPLOY_GITHUB_DISPATCH_ACCEPTED") {
         // طلب أُرسل فقط: النشر يبدأ ويكتمل في GitHub — لا ادعاء للنجاح قبل
         // اكتمال التنفيذ هناك. لغة بسيطة للمشرف دون مصطلحات تقنية.
-        const dispatchedEnv: "TEST" | "LIVE" = result.branch === "main" ? "LIVE" : "TEST";
+        const dispatchedEnv: "TEST" | "LIVE" =
+          result.environment ?? (result.branch === "main" ? "LIVE" : "TEST");
         const shortSha =
           typeof result.commit === "string" && result.commit.length >= 7
             ? result.commit.slice(0, 7)
@@ -939,9 +937,14 @@ export function DeployBar() {
       if (!testPublishSource) {
         throw new Error("اختر مصدر TEST (OLD أو NEW) قبل المزامنة والنشر.");
       }
+      if (!testExpectedSha) {
+        throw new Error("انتظر بناء Snapshot المحلي وقراءة SHA قبل النشر.");
+      }
       const res = await apiRequest("POST", "/api/admin/deploy/sync/test", {
         environment: "TEST",
         source: testPublishSource,
+        expectedSha: testExpectedSha,
+        snapshot: true,
       });
       return res.json() as Promise<{
         result?: DeployBranchPushResult;
@@ -1151,28 +1154,56 @@ export function DeployBar() {
         ? "https://rwqan--rwqan-757.europe-west4.hosted.app/"
         : "https://rwqan-backend--rwqan-757.europe-west4.hosted.app/");
     if (targetEnv === "LIVE") {
-      // Design-aware LIVE: pass the selected design + approved SHA. Without a
-      // selection, keep the legacy path (deploy main tip) exactly as before.
+      // LIVE must consume the SAME immutable snapshot SHA that succeeded on
+      // TEST. There is no fallback to a branch tip or an old pinned SHA.
       const liveSource = testPublishSource;
       const liveExpected = testExpectedSha;
-      if (liveSource && !liveExpected) {
+      if (!liveSource) {
         toast({
-          title: "SHA التصميم غير جاهز",
-          description: "انتظر قراءة SHA من GitHub للمصدر المختار قبل نشر LIVE.",
+          title: "اختر التصميم أولًا",
+          description: "اختر OLD أو NEW لعرض Snapshot المحلي قبل نشر LIVE.",
           variant: "destructive",
         });
         return;
       }
-      const designLine = liveSource
-        ? `\nالتصميم: ${liveSource} — الفرع ${testSources?.sources[liveSource]?.branch ?? "?"}\nSHA: ${liveExpected}`
-        : "\nالتصميم: OLD (المسار القديم main)";
+      const liveInfo = testSources?.sources[liveSource];
+      if (!liveExpected || !liveInfo?.available) {
+        toast({
+          title: "Snapshot غير جاهز",
+          description: "انتظر بناء Snapshot المحلي وقراءة SHA قبل النشر.",
+          variant: "destructive",
+        });
+        return;
+      }
+      if (!liveInfo.snapshotSaved) {
+        toast({
+          title: "Snapshot غير محفوظ",
+          description:
+            "هذا الـSnapshot لم يُحفظ على GitHub بعد. اختبره على TEST أولًا — لن يُنشر SHA قديم بدلًا منه.",
+          variant: "destructive",
+        });
+        return;
+      }
+      if (!liveInfo.tested) {
+        toast({
+          title: "Snapshot لم يُختبر على TEST",
+          description:
+            "يجب أن ينجح نفس SHA على TEST أولًا. LIVE يرفض نشر Snapshot غير مُثبت الاختبار.",
+          variant: "destructive",
+        });
+        return;
+      }
       const confirmed = window.confirm(
-        "هل تريد تحديث الموقع الرسمي بآخر نسخة موجودة على فرعه؟\n\n" +
+        "هل تريد نشر نفس Snapshot الذي نجح على TEST إلى الموقع الرسمي؟\n\n" +
+          `التصميم: ${liveSource}\n` +
+          `الفرع: ${liveInfo.branch ?? "?"}\n` +
+          `SHA الحقيقي لمحتوى التطبيق: ${liveExpected}\n` +
+          `Snapshot: ${liveInfo.snapshotTag ?? "—"}\n` +
+          `دليل اختبار TEST: ${liveInfo.testedTag ?? "—"}\n` +
           `رابط الاستضافة: ${domain}\n` +
           "الموقع الرسمي: https://rwqan.sa\n" +
-          `متابعة تقدّم التحديث: ${GH_LIVE_ACTIONS_URL}\n` +
-          designLine +
-          "\n\nالتحديث يبدأ من GitHub تلقائيًا، وهو لا يمس بيئة التجربة إطلاقًا.\n" +
+          `متابعة تقدّم التحديث: ${GH_LIVE_ACTIONS_URL}\n\n` +
+          "سيُستخدم نفس هذا الـSHA بالضبط في checkout وفي إنشاء الـrollout.\n" +
           "الموافقة هنا طلب بدء التحديث فقط — اكتمال التحديث يظهر في صفحة المتابعة أعلاه.",
       );
       if (!confirmed) return;
@@ -1197,36 +1228,35 @@ export function DeployBar() {
         return;
       }
       const info = testSources?.sources[testPublishSource];
+      if (!info?.available) {
+        toast({
+          title: "Snapshot غير جاهز",
+          description: info?.reason ?? "تعذّر بناء Snapshot من العمل المحلي.",
+          variant: "destructive",
+        });
+        return;
+      }
       const sourceLabel = testPublishSource === "OLD"
         ? "OLD — التصميم القديم"
         : "NEW — التصميم الجديد 2027";
-      const sourceBranch = info?.branch ?? (testPublishSource === "OLD" ? "main" : "test/unified-gateway-ui-only");
-      const committedAt = info?.committedAt
+      const sourceBranch = info.branch ?? (testPublishSource === "OLD" ? "main" : "test/unified-gateway-ui-only");
+      const committedAt = info.committedAt
         ? new Date(info.committedAt).toLocaleString("ar-SA", { hour12: false })
         : "غير معروف";
-      const branchTipLine =
-        info?.branchTipSha && info.branchTipSha !== testExpectedSha
-          ? `\nرأس الفرع الحالي (قد يحتوي commit تعريف الـWorkflow): ${info.branchTipSha}`
-          : "";
-      const testDirtyWarning =
-        state.git?.worktree === "dirty"
-          ? "\n\nتنبيه: توجد تغييرات محلية غير محفوظة. النشر يستخدم SHA GitHub المعتمد، وليس شجرة العمل المحلية."
-          : "";
       const confirmed = window.confirm(
-        "تأكيد نشر نسخة محددة إلى بيئة التجربة؟\n\n" +
+        "تأكيد حفظ Snapshot المحلي ونشره إلى بيئة التجربة؟\n\n" +
           `المصدر: ${sourceLabel}\n` +
           `الفرع: ${sourceBranch}\n` +
-          `SHA الكامل: ${testExpectedSha}\n` +
-          branchTipLine +
-          `\nتاريخ الإصدار: ${committedAt}\n` +
-          `ملخص Commit: ${info?.subject ?? "غير معروف"}\n` +
-          `بصمة التصميم: ${info?.design === "old" ? "تصميم قديم" : info?.design === "new" ? "تصميم جديد" : "غير محددة"}\n` +
+          `SHA الحقيقي لمحتوى التطبيق: ${testExpectedSha}\n` +
+          `Snapshot tag: ${info.snapshotTag ?? "سيُنشأ الآن"}\n` +
+          `عدد ملفات التطبيق: ${info.changeCount ?? 0} (استُثني ${info.excludedCount ?? 0} مخرجًا)\n` +
+          `تاريخ Snapshot: ${committedAt}\n` +
           `الوجهة: TEST backend (rwqan-backend @ europe-west4)\n` +
           `رابط بيئة التجربة: ${domain}\n` +
           `متابعة تقدّم التحديث: ${GH_TEST_ACTIONS_URL}\n\n` +
-          "سيستخدم الـWorkflow نفس هذا SHA في checkout وفي إنشاء الـrollout، ويرفض أي اختلاف.\n" +
-          "الموافقة هنا طلب بدء التحديث فقط — اكتمال التحديث يظهر في صفحة المتابعة أعلاه." +
-          testDirtyWarning,
+          "سيُحفظ العمل المحلي الآن في Snapshot ثابت، ثم يُستخدم نفس هذا SHA في checkout وفي إنشاء الـrollout.\n" +
+          "بعد نجاح TEST سيُسجَّل دليل اختبار يسمح بنشر نفس Snapshot إلى LIVE.\n" +
+          "الموافقة هنا طلب بدء التحديث فقط — اكتمال التحديث يظهر في صفحة المتابعة أعلاه.",
       );
       if (!confirmed) return;
       publishMutation.mutate({
@@ -1683,14 +1713,18 @@ export function DeployBar() {
               ) : null}
             </div>
             <span
-              className="max-w-[11rem] truncate font-mono text-[9px] text-muted-foreground"
-              title={testExpectedSha ?? testSourcesError ?? ""}
+              className="max-w-[14rem] truncate font-mono text-[9px] text-muted-foreground"
+              title={
+                testPublishSource
+                  ? `${testSources?.sources[testPublishSource]?.snapshotTag ?? ""}\n${testExpectedSha ?? ""}`
+                  : testSourcesError ?? ""
+              }
               data-testid="deploy-bar-test-source-sha"
             >
               {testPublishSource
-                ? `${testPublishSource} · ${testSources?.sources[testPublishSource]?.branch ?? "…"} · ${testExpectedSha ?? "بانتظار SHA"}`
+                ? `${testPublishSource} · Snapshot ${testExpectedSha ?? "بانتظار SHA"}${testSources?.sources[testPublishSource]?.tested ? " · TEST ✓" : testSources?.sources[testPublishSource]?.snapshotSaved ? " · محفوظ" : " · غير محفوظ"}`
                 : testSourcesError
-                  ? "تعذّر قراءة SHA"
+                  ? "تعذّر بناء Snapshot"
                   : "اختر التصميم (OLD/NEW)"}
             </span>
           </div>

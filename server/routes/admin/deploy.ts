@@ -74,10 +74,15 @@ import {
 import { readDeployToolsInfo } from "../../services/DeployToolsService";
 import {
   dispatchLiveDesignDeployWorkflow,
+  dispatchSnapshotDeployWorkflow,
   dispatchTestDeployWorkflow,
   readDeployWorkflowRunStatus,
-  readTestSourceSnapshot,
 } from "../../services/DeployGhWorkflowService";
+import {
+  ensureSnapshot,
+  readDeploySnapshotSource,
+  verifySnapshotForDeploy,
+} from "../../services/DeploySnapshotService";
 import { testDesignBranch } from "../../config/testPublishSources";
 import {
   resolveDeployGithubToken,
@@ -345,33 +350,29 @@ export function createAdminDeployRouter(
     }
   });
 
-  // Read-only TEST source preview: the remote tip + commit metadata + a
-  // deterministic design fingerprint for OLD (main) and NEW
-  // (test/unified-gateway-ui-only). Used by the deploy bar to show the EXACT
-  // SHA before the admin approves. No write, no deploy, no secrets.
+  // Read-only LOCAL snapshot preview for OLD and NEW. The design worktree is
+  // resolved explicitly (main for OLD, test/unified-gateway-ui-only for NEW),
+  // so the two designs can never inspect or publish each other's files. No ref
+  // is moved and no deploy is dispatched here.
   router.get("/api/admin/deploy/test-sources", async (_req, res) => {
     res.set("Cache-Control", "no-store, private");
     try {
-      const githubEnv = await resolveStatusGithubEnv();
+      const repoRoot = process.cwd();
       const [oldSnapshot, newSnapshot] = await Promise.all([
-        readTestSourceSnapshot("OLD", githubEnv, fetch, undefined, process.cwd()),
-        readTestSourceSnapshot("NEW", githubEnv, fetch, undefined, process.cwd()),
+        readDeploySnapshotSource({ repoRoot, design: "OLD" }),
+        readDeploySnapshotSource({ repoRoot, design: "NEW" }),
       ]);
       res.json({
-        approvedOldSha: TEST_PUBLISH_APPROVED_OLD_SHA,
+        approvedOldSha: oldSnapshot.snapshotSha ?? "",
         sources: {
-          OLD: {
-            ...oldSnapshot,
-            approvedSha: TEST_PUBLISH_APPROVED_OLD_SHA,
-            matchesApproved: oldSnapshot.matchesApproved === true,
-          },
+          OLD: oldSnapshot,
           NEW: newSnapshot,
         },
       });
     } catch {
       res.status(503).json({
         code: "TEST_SOURCES_UNAVAILABLE",
-        error: "تعذّر قراءة مصادر النشر إلى TEST (استعلام قراءة فقط).",
+        error: "تعذّر بناء معاينة Snapshot المحلية (قراءة فقط).",
       });
     }
   });
@@ -506,11 +507,148 @@ export function createAdminDeployRouter(
     }
     syncInFlight = true;
     try {
-      // Publish-only retry: the branch was already synced; re-dispatch the same
-      // approved SHA without re-uploading anything.
+      // LEGACY sync path (kept for existing API clients/tests). The deploy bar
+      // always sends `snapshot: true`, which selects the immutable LOCAL
+      // snapshot path below. The legacy path is never used by the new UI.
+      if (body.snapshot !== true) {
+        if (body.retryPublish === true) {
+          const sha =
+            typeof body.expectedSha === "string"
+              ? body.expectedSha.trim().toLowerCase()
+              : "";
+          if (!/^[0-9a-f]{40}$/.test(sha)) {
+            res.status(400).json({
+              code: "DEPLOY_EXPECTED_SHA_REQUIRED",
+              error: "إعادة محاولة النشر تتطلب SHA كاملًا (40 خانة).",
+            });
+            return;
+          }
+          const github = await githubDispatchEnvironment();
+          if (!github.ready) {
+            res.status(409).json({
+              code: "DEPLOY_GITHUB_AUTH_REQUIRED",
+              error: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+            });
+            return;
+          }
+          const publish = await dispatchTest(
+            {
+              commit: sha,
+              cwd: repoRoot,
+              branch,
+              source: design,
+              expectedSha: sha,
+            },
+            github.environment,
+          );
+          res.json({ design, branch, retried: true, publish });
+          return;
+        }
+
+        let workspace: Awaited<ReturnType<typeof resolveWorkspace>> | null = null;
+        let result: DeployBranchPushResult;
+        if (design === "NEW") {
+          workspace = await resolveWorkspace({
+            environment: "TEST",
+            repoRoot,
+            createLiveWorktree: false,
+          });
+          result = await runTestSync({ workspace });
+        } else {
+          const worktreePath = path.resolve(
+            repoRoot,
+            "..",
+            `${path.basename(repoRoot)}-old-test`,
+          );
+          result = await runOldDesignSync({
+            oldWorkspace: repoRoot,
+            repoRoot,
+            worktreePath,
+          });
+        }
+
+        if (result.ok && result.skipped) {
+          const tipLabel = result.remoteSha
+            ? ` — رأس ${result.remoteSha.slice(0, 7)}`
+            : "";
+          result = {
+            ...result,
+            detail:
+              design === "OLD"
+                ? `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch}${tipLabel}.`
+                : `لا توجد تحديثات جديدة للتصميم ${design} على الفرع ${branch}${tipLabel}.`,
+          };
+        }
+
+        try {
+          const store = getStore();
+          if (await store.isPersistent()) {
+            await store.recordAudit({
+              action: result.ok ? "sync_test" : "sync_test_failed",
+              environment: "TEST",
+              result: result.ok ? "ok" : "rejected",
+              reason: `[${design}→${branch}] ${result.detail}`,
+            });
+          }
+        } catch {
+          // Best-effort audit.
+        }
+
+        let publish: unknown = null;
+        if (result.ok && result.pushed) {
+          const sha = (result.pushedSha ?? result.commitSha ?? "").toLowerCase();
+          const github = await githubDispatchEnvironment();
+          if (!github.ready) {
+            publish = {
+              kind: "blocked",
+              stage: "auth",
+              reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+            };
+          } else {
+            try {
+              publish = await dispatchTest(
+                {
+                  commit: sha,
+                  cwd: repoRoot,
+                  branch,
+                  source: design,
+                  expectedSha: sha,
+                },
+                github.environment,
+              );
+            } catch (error) {
+              publish = {
+                kind: "blocked",
+                stage: "target",
+                reason:
+                  error instanceof Error
+                    ? error.message
+                    : "تعذّر إرسال طلب النشر إلى GitHub.",
+              };
+            }
+          }
+        }
+
+        res.json({ result, workspace, design, branch, publish });
+        return;
+      }
+
+      const requestedSha =
+        typeof body.expectedSha === "string"
+          ? body.expectedSha.trim().toLowerCase()
+          : "";
+      if (!requestedSha || !/^[0-9a-f]{40}$/.test(requestedSha)) {
+        res.status(400).json({
+          code: "DEPLOY_EXPECTED_SHA_REQUIRED",
+          error: "SHA المعتمد مطلوب ويجب أن يكون SHA كاملًا (40 خانة) — لا نشر بدون Snapshot محدد.",
+        });
+        return;
+      }
+
+      // Publish-only retry: the snapshot tag is already published; re-dispatch
+      // exactly that SHA without rebuilding or falling back to another commit.
       if (body.retryPublish === true) {
-        const sha = typeof body.expectedSha === "string" ? body.expectedSha.trim().toLowerCase() : "";
-        if (!/^[0-9a-f]{40}$/.test(sha)) {
+        if (!requestedSha) {
           res.status(400).json({
             code: "DEPLOY_EXPECTED_SHA_REQUIRED",
             error: "إعادة محاولة النشر تتطلب SHA كاملًا (40 خانة).",
@@ -525,13 +663,12 @@ export function createAdminDeployRouter(
           });
           return;
         }
-        const publish = await dispatchTest(
+        const publish = await dispatchSnapshotDeployWorkflow(
           {
-            commit: sha,
-            cwd: repoRoot,
-            branch,
+            environment: "TEST",
             source: design,
-            expectedSha: sha,
+            expectedSha: requestedSha,
+            cwd: repoRoot,
           },
           github.environment,
         );
@@ -539,97 +676,124 @@ export function createAdminDeployRouter(
         return;
       }
 
-      let workspace: Awaited<ReturnType<typeof resolveDeployWorkspace>> | null = null;
-      let result: DeployBranchPushResult;
-      if (design === "NEW") {
-        workspace = await resolveWorkspace({
-          environment: "TEST",
-          repoRoot,
-          createLiveWorktree: false,
+      const ensured = await ensureSnapshot({
+        repoRoot,
+        design,
+        expectedSha: requestedSha || null,
+        runChecks: true,
+      });
+      if (!ensured.ok || !ensured.preview?.snapshotSha) {
+        try {
+          const store = getStore();
+          if (await store.isPersistent()) {
+            await store.recordAudit({
+              action: "sync_test_failed",
+              environment: "TEST",
+              result: "rejected",
+              reason: `[${design}→${branch}] ${ensured.detail}`,
+            });
+          }
+        } catch {
+          // Best-effort audit.
+        }
+        res.status(409).json({
+          code: "DEPLOY_SNAPSHOT_FAILED",
+          error: ensured.detail,
+          snapshot: ensured.preview,
         });
-        result = await runTestSync({ workspace });
-      } else {
-        // OLD working tree is the current repoRoot (main); the dedicated
-        // test/old-design worktree receives only the mirrored diffs.
-        const worktreePath = path.resolve(
-          repoRoot,
-          "..",
-          `${path.basename(repoRoot)}-old-test`
-        );
-        result = await runOldDesignSync({
-          oldWorkspace: repoRoot,
-          repoRoot,
-          worktreePath,
-        });
+        return;
       }
 
-      // Make a "no updates" result explicit about WHICH design/branch/SHA was
-      // inspected, so it can never be confused with another source.
-      if (result.ok && result.skipped) {
-        const tipLabel = result.remoteSha
-          ? ` — رأس ${result.remoteSha.slice(0, 7)}`
-          : "";
-        result = {
-          ...result,
-          detail:
-            design === "OLD"
-              ? `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch}${tipLabel}.`
-              : `لا توجد تحديثات جديدة للتصميم ${design} على الفرع ${branch}${tipLabel}.`,
-        };
-      }
-
+      const snapshot = ensured.preview;
+      const sha = snapshot.snapshotSha!;
       try {
         const store = getStore();
         if (await store.isPersistent()) {
           await store.recordAudit({
-            action: result.ok ? "sync_test" : "sync_test_failed",
+            action: "sync_test",
             environment: "TEST",
-            result: result.ok ? "ok" : "rejected",
-            reason: `[${design}→${branch}] ${result.detail}`,
+            result: "ok",
+            reason: `[${design}→${branch}] ${ensured.detail}`,
           });
         }
       } catch {
         // Best-effort audit.
       }
 
-      // Dispatch the publish ONLY after a real push. A failed or skipped sync
-      // never publishes.
       let publish: unknown = null;
-      if (result.ok && result.pushed) {
-        const sha = (result.pushedSha ?? result.commitSha ?? "").toLowerCase();
-        const github = await githubDispatchEnvironment();
-        if (!github.ready) {
+      const github = await githubDispatchEnvironment();
+      if (!github.ready) {
+        publish = {
+          kind: "blocked",
+          stage: "auth",
+          reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+        };
+      } else {
+        try {
+          publish = await dispatchSnapshotDeployWorkflow(
+            {
+              environment: "TEST",
+              source: design,
+              expectedSha: sha,
+              cwd: repoRoot,
+            },
+            github.environment,
+          );
+        } catch (error) {
           publish = {
             kind: "blocked",
-            stage: "auth",
-            reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+            stage: "target",
+            reason:
+              error instanceof Error
+                ? error.message
+                : "تعذّر إرسال طلب النشر إلى GitHub.",
           };
-        } else {
-          try {
-            publish = await dispatchTest(
-              {
-                commit: sha,
-                cwd: repoRoot,
-                branch,
-                source: design,
-                expectedSha: sha,
-              },
-              github.environment,
-            );
-          } catch (error) {
-            publish = {
-              kind: "blocked",
-              stage: "target",
-              reason:
-                error instanceof Error
-                  ? error.message
-                  : "تعذّر إرسال طلب النشر إلى GitHub.",
-            };
-          }
         }
       }
 
-      res.json({ result, workspace, design, branch, publish });
+      const result: DeployBranchPushResult = {
+        environment: "TEST",
+        ok: true,
+        pushed: ensured.pushed,
+        skipped: false,
+        branch,
+        localSha: sha,
+        remoteSha: sha,
+        pushedSha: sha,
+        commitSha: sha,
+        commitMessage: snapshot.subject,
+        commitUrl: null,
+        changeCount: snapshot.changeCount,
+        detail: ensured.detail,
+        stage: "final",
+        stages: [
+          {
+            stage: "changes",
+            status: "ok",
+            message: `${snapshot.changeCount} ملف تطبيق داخل Snapshot (استُثني ${snapshot.excludedCount} مخرجًا).`,
+          },
+          {
+            stage: ensured.pushed ? "push" : "verify",
+            status: "ok",
+            message: ensured.detail,
+          },
+        ],
+      };
+
+      res.json({
+        result,
+        workspace: {
+          environment: "TEST",
+          branch,
+          path: snapshot.workspacePath,
+          label: `مساحة ${design} — ${branch}`,
+          created: false,
+        },
+        design,
+        branch,
+        publish,
+        snapshot,
+      });
     } catch (error) {
       res.status(503).json({
         code: "DEPLOY_WORKSPACE_UNAVAILABLE",
@@ -1103,6 +1267,7 @@ export function createAdminDeployRouter(
         }
         publishExpectedSha = bodyExpectedSha.toLowerCase();
         if (
+          body.snapshot !== true &&
           bodySource === "OLD" &&
           publishExpectedSha !== TEST_PUBLISH_APPROVED_OLD_SHA
         ) {
@@ -1139,6 +1304,143 @@ export function createAdminDeployRouter(
         publishSource = bodySource;
         publishExpectedSha = bodyExpectedSha.toLowerCase();
       }
+
+      // Snapshot path used by the deploy bar for BOTH TEST and LIVE. The same
+      // immutable commit SHA is sent to both workflows. TEST may create/publish
+      // the snapshot (after local checks); LIVE may only consume a snapshot
+      // whose exact SHA already succeeded on TEST.
+      if (
+        approvalRequested &&
+        body.snapshot === true &&
+        publishSource &&
+        publishExpectedSha
+      ) {
+        let snapshot: unknown = null;
+        if (environment === "TEST") {
+          const ensured = await ensureSnapshot({
+            repoRoot: process.cwd(),
+            design: publishSource,
+            expectedSha: publishExpectedSha,
+            runChecks: true,
+          });
+          snapshot = ensured.preview;
+          if (!ensured.ok || !ensured.preview?.snapshotSha) {
+            await store.recordAudit({
+              action: "publish_failed",
+              environment,
+              result: "rejected",
+              reason: ensured.detail,
+            });
+            res.status(409).json({
+              code: "DEPLOY_SNAPSHOT_FAILED",
+              error: ensured.detail,
+              snapshot: ensured.preview,
+            });
+            return;
+          }
+          if (ensured.preview.snapshotSha !== publishExpectedSha) {
+            await store.recordAudit({
+              action: "publish_failed",
+              environment,
+              result: "rejected",
+              reason: "تغيّر Snapshot المحلي بعد المعاينة.",
+            });
+            res.status(409).json({
+              code: "DEPLOY_SNAPSHOT_STALE",
+              error:
+                "تغيّرت الملفات المحلية بعد معاينة Snapshot. حدّث المعاينة ثم أعد المحاولة.",
+              snapshot: ensured.preview,
+            });
+            return;
+          }
+        } else {
+          const gate = await verifySnapshotForDeploy({
+            repoRoot: process.cwd(),
+            design: publishSource,
+            sha: publishExpectedSha,
+            requireTested: true,
+          });
+          snapshot = gate;
+          if (!gate.ok) {
+            await store.recordAudit({
+              action: "publish_blocked",
+              environment,
+              result: "rejected",
+              reason: gate.reason ?? "Snapshot غير جاهز للنشر.",
+            });
+            res.status(409).json({
+              code: "DEPLOY_SNAPSHOT_NOT_READY",
+              error: gate.reason ?? "Snapshot غير جاهز للنشر.",
+              snapshot: gate,
+            });
+            return;
+          }
+        }
+
+        const github = await githubDispatchEnvironment();
+        if (!github.ready) {
+          await store.recordAudit({
+            action: "publish_failed",
+            environment,
+            result: "rejected",
+            reason: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+          });
+          res.status(409).json({
+            code: "DEPLOY_GITHUB_AUTH_REQUIRED",
+            error: GITHUB_DISPATCH_AUTH_REQUIRED_REASON,
+            snapshot,
+          });
+          return;
+        }
+        const dispatch = await dispatchSnapshotDeployWorkflow(
+          {
+            environment: environment as "TEST" | "LIVE",
+            source: publishSource,
+            expectedSha: publishExpectedSha,
+            cwd: process.cwd(),
+          },
+          github.environment,
+        );
+        if (dispatch.kind !== "accepted") {
+          await store.recordAudit({
+            action: dispatch.kind === "blocked" ? "publish_blocked" : "publish_failed",
+            environment,
+            result: "rejected",
+            reason: dispatch.reason,
+          });
+          res.status(dispatch.kind === "blocked" ? 409 : 502).json({
+            code: dispatch.kind === "blocked" ? "DEPLOY_BLOCKED" : "DEPLOY_GITHUB_DISPATCH_FAILED",
+            error: dispatch.reason,
+            stage: "stage" in dispatch ? dispatch.stage : null,
+            via: "github_actions",
+            design: publishSource,
+            snapshot,
+          });
+          return;
+        }
+        await store.recordAudit({
+          action: "publish_dispatched",
+          environment,
+          result: "accepted",
+          reason: `${dispatch.detail} (commit ${dispatch.commit.slice(0, 7)})`,
+        });
+        res.status(202).json({
+          code: "DEPLOY_GITHUB_DISPATCH_ACCEPTED",
+          detail: dispatch.detail,
+          target: null,
+          branch: dispatch.branch,
+          commit: dispatch.commit,
+          actionsUrl: dispatch.actionsUrl,
+          via: "github_actions",
+          worktree: "clean",
+          localChangesIgnored: false,
+          environment,
+          design: publishSource,
+          snapshot,
+        });
+        return;
+      }
+
       const context = await readGitContext();
       const report = await collectChecks();
       // Use the latest explicitly-run checks (real results + run times) where

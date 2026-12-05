@@ -130,13 +130,13 @@ test("the mismatch guard runs BEFORE any confirmation, separated per environment
   // Use the PUBLISH confirmation text, not an unrelated confirm elsewhere in
   // the component (e.g. the LIVE sync confirmation).
   const confirm = source.indexOf(
-    "هل تريد تحديث الموقع الرسمي بآخر نسخة موجودة على فرعه؟"
+    "هل تريد نشر نفس Snapshot الذي نجح على TEST إلى الموقع الرسمي؟"
   );
   assert.ok(mismatch > 0 && confirm > 0 && mismatch < confirm);
   // Each environment targets its own tracked env; LIVE publish uses its own
   // workflow and explicit confirmation (no separate production opt-in).
   assert.match(source, /state\.productionDeployEnabled/);
-  assert.match(source, /هل تريد تحديث الموقع الرسمي بآخر نسخة موجودة على فرعه؟/);
+  assert.match(source, /هل تريد نشر نفس Snapshot الذي نجح على TEST إلى الموقع الرسمي؟/);
   assert.match(source, /rwqan\.sa/);
   // Success is only claimed after the post-deploy verification passed.
   assert.match(source, /release\?\.postDeploy\?\.ok === true/);
@@ -233,22 +233,23 @@ test("pre-publish check button sends the request and shows pending/progress/resu
   assert.match(source, /setQueryData/);
 });
 
-test("TEST publish no longer auto-commits or auto-pushes; it warns about local changes", () => {
+test("TEST publish saves an immutable LOCAL snapshot and never auto-commits or auto-pushes", () => {
   const source = read("./deploy-bar.tsx");
   assert.doesNotMatch(source, /autoCommit/);
   assert.doesNotMatch(source, /DeployTestAutoCommitService/);
   assert.match(source, /localChangesIgnored/);
-  assert.match(source, /النشر يستخدم SHA GitHub المعتمد/);
-  assert.match(source, /شجرة العمل المحلية/);
+  assert.match(source, /snapshot: true/);
+  assert.match(source, /سيُحفظ العمل المحلي الآن في Snapshot ثابت/);
+  assert.match(source, /Snapshot tag/);
 });
 
 
 test("TEST publish confirmation and result messages use plain Arabic (no technical jargon)", () => {
   const source = read("./deploy-bar.tsx");
   // The confirmation prompt is written for a non-technical site owner.
-  assert.match(source, /تأكيد نشر نسخة محددة إلى بيئة التجربة/);
+  assert.match(source, /تأكيد حفظ Snapshot المحلي ونشره إلى بيئة التجربة/);
   assert.match(source, /رابط بيئة التجربة/);
-  assert.match(source, /سيستخدم الـWorkflow نفس هذا SHA/);
+  assert.match(source, /سيُستخدم نفس هذا الـSHA/);
   assert.match(source, /الموافقة هنا طلب بدء التحديث فقط/);
   // No technical terms in the confirm/result surface.
   assert.doesNotMatch(source, /workflow_dispatch/);
@@ -302,7 +303,7 @@ test("global CSS offsets the layout only while the deploy bar is active", () => 
   assert.match(css, /html\.rwqan-deploy-active body\s*\{[\s\S]*padding-top/);
 });
 
-test("deploy-live workflow supports OLD/NEW with source+expected_sha and keeps the legacy path", () => {
+test("deploy-live workflow deploys only a TEST-verified snapshot SHA", () => {
   const yml = read("../../.github/workflows/deploy-live.yml");
   // Design-aware inputs + production environment protection.
   assert.match(yml, /^\s*source:/m);
@@ -311,19 +312,19 @@ test("deploy-live workflow supports OLD/NEW with source+expected_sha and keeps t
   // Both approved design refs are accepted; anything else is refused.
   assert.match(yml, /refs\/heads\/main/);
   assert.match(yml, /refs\/heads\/test\/unified-gateway-ui-only/);
-  // Strict sourceâ†”ref validation + SHA ancestry verification.
-  assert.match(yml, /design_verified/);
-  assert.match(yml, /merge-base --is-ancestor/);
-  // The rollout uses the resolved approved commit (not a guessed value).
+  // The snapshot tag is the application source; ancestry is no longer enough.
+  assert.match(yml, /rwqan-snapshot\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
+  assert.match(yml, /rwqan-tested\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
+  assert.match(yml, /RWQAN-Design:/);
+  assert.doesNotMatch(yml, /merge-base --is-ancestor/);
+  // The rollout uses the verified approved commit (not a guessed value).
   assert.match(yml, /steps\.approval\.outputs\.commit/);
-  // The legacy path (empty expected_sha) still deploys github.sha.
-  assert.match(yml, /LEGACY/);
-  assert.match(yml, /github\.sha/);
+  assert.doesNotMatch(yml, /LEGACY/);
+  assert.doesNotMatch(yml, /github\.sha/);
   // Never weakens the existing WIF secret usage.
   assert.match(yml, /secrets\.WIF_PROVIDER/);
   assert.match(yml, /secrets\.WIF_SERVICE_ACCOUNT/);
 });
-
 
 test("LIVE uses design-aware source/SHA and never the legacy local preflight", () => {
   const source = read("./deploy-bar.tsx");

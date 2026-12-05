@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
+  snapshotTagFor,
+  testedTagFor,
   TEST_PUBLISH_APPROVED_OLD_SHA,
   testPublishBranch,
 } from "../config/testPublishSources";
@@ -372,6 +374,45 @@ async function compareAncestryViaApi(
     return null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * READ-ONLY: exact target of a lightweight Git tag via the GitHub API. The
+ * snapshot tags created by this app are lightweight, so `object.type` MUST be
+ * `commit`. Annotated tags or unreadable refs fail closed instead of being
+ * interpreted as a commit.
+ */
+async function readTagTargetViaApi(
+  repository: string,
+  tag: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<{ sha: string | null; status: number | null }> {
+  const url = `${GH_API_BASE}/repos/${repository}/git/ref/tags/${encodeURIComponent(tag)}`;
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: githubHeaders(token),
+      signal: AbortSignal.timeout(API_READ_TIMEOUT_MS),
+    });
+    if (response.status !== 200) {
+      return { sha: null, status: response.status };
+    }
+    const body = (await response.json()) as {
+      object?: { type?: unknown; sha?: unknown };
+    };
+    const objectType = typeof body?.object?.type === "string" ? body.object.type : "";
+    const sha =
+      typeof body?.object?.sha === "string"
+        ? body.object.sha.trim().toLowerCase()
+        : "";
+    if (objectType !== "commit" || !/^[0-9a-f]{40}$/.test(sha)) {
+      return { sha: null, status: null };
+    }
+    return { sha, status: 200 };
+  } catch {
+    return { sha: null, status: null };
   }
 }
 
@@ -1172,6 +1213,175 @@ export async function dispatchLiveDesignDeployWorkflow(
     token,
     `أُرسل طلب نشر الموقع الرسمي (${request.source}) من الفرع ${branch} عند الـSHA ${expectedSha.slice(0, 7)}.` +
       " سيُنشأ الـRollout من نفس الـSHA عبر GitHub Actions — هذا الطلب لا يثبت نجاح النشر نفسه.",
+    expectedSha,
+    fetchImpl,
+    { source: request.source, expected_sha: expectedSha },
+  );
+}
+
+/**
+ * Design-aware snapshot dispatch. This is the ONLY path used by the deploy bar
+ * after the snapshot fix: both TEST and LIVE receive the same immutable
+ * `expected_sha` and the workflows verify the design-scoped snapshot tag.
+ * LIVE additionally requires the tested tag created by TEST after success.
+ */
+export interface GhSnapshotDispatchRequest {
+  environment: "TEST" | "LIVE";
+  source: "OLD" | "NEW";
+  expectedSha: string;
+  cwd: string;
+}
+
+export async function dispatchSnapshotDeployWorkflow(
+  request: GhSnapshotDispatchRequest,
+  environment: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<GhWorkflowDispatchResult> {
+  const expectedSha = request.expectedSha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason: "SHA المعتمد مفقود أو غير صالح — يجب تمرير SHA كامل (40 خانة).",
+    };
+  }
+  const branch =
+    request.environment === "LIVE"
+      ? request.source === "OLD"
+        ? DEPLOY_GH_LIVE_BRANCH
+        : DEPLOY_GH_TEST_BRANCH
+      : request.source === "OLD"
+        ? "test/old-design"
+        : DEPLOY_GH_TEST_BRANCH;
+  const workflowFile =
+    request.environment === "LIVE"
+      ? DEPLOY_GH_LIVE_WORKFLOW_FILE
+      : DEPLOY_GH_TEST_WORKFLOW_FILE;
+  const config: ResolvedGhEnvConfig = {
+    repository:
+      request.environment === "LIVE"
+        ? DEPLOY_GH_LIVE_REPOSITORY
+        : DEPLOY_GH_TEST_REPOSITORY,
+    branch,
+    workflowFile,
+    remoteName: DEPLOY_GH_LIVE_REMOTE_NAME,
+  };
+
+  if (!GH_SANE_BRANCH_PATTERN.test(branch) || branch.includes("..")) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع المطلوب غير صالح لنشر Snapshot.",
+    };
+  }
+  if (
+    request.environment === "TEST" &&
+    branch !== "test/old-design" &&
+    branch !== DEPLOY_GH_TEST_BRANCH
+  ) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "فرع TEST غير مصرح به لنشر Snapshot.",
+    };
+  }
+  if (
+    request.environment === "LIVE" &&
+    branch !== DEPLOY_GH_LIVE_BRANCH &&
+    branch !== DEPLOY_GH_TEST_BRANCH
+  ) {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "فرع LIVE غير مصرح به لنشر Snapshot.",
+    };
+  }
+  if (request.environment === "LIVE" && branch === DEPLOY_GH_LIVE_BRANCH && request.source !== "OLD") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع main مخصص لمصدر OLD فقط — رُفض الطلب.",
+    };
+  }
+  if (branch === DEPLOY_GH_TEST_BRANCH && request.source !== "NEW") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason: "الفرع test/unified-gateway-ui-only مخصص لمصدر NEW فقط — رُفض الطلب.",
+    };
+  }
+
+  const token = environment[DEPLOY_GH_TOKEN_ENV_KEY]?.trim() ?? "";
+  if (!token) {
+    return {
+      kind: "blocked",
+      stage: "auth",
+      reason:
+        "إعداد GitHub المطلوب غير متوفر: لا يوجد رمز وصول GitHub (" +
+        DEPLOY_GH_TOKEN_ENV_KEY +
+        ") في إعدادات الخادم لاستدعاء GitHub API. لا يُنشئ التطبيق أي رمز تلقائيًا — يجب أن يوفّره المشرف بصلاحية actions:write على " +
+        config.repository +
+        ".",
+    };
+  }
+
+  const snapshotTag = snapshotTagFor(request.source, expectedSha);
+  const snapshotTarget = await readTagTargetViaApi(
+    config.repository,
+    snapshotTag,
+    token,
+    fetchImpl,
+  );
+  if (snapshotTarget.sha !== expectedSha) {
+    return {
+      kind: "blocked",
+      stage: "source",
+      reason:
+        `Snapshot ${expectedSha.slice(0, 7)} غير محفوظ أو لا يطابق الوسم ${snapshotTag} — ` +
+        "احفظ Snapshot أولًا، ولن يُستخدم SHA قديم بدلًا منه.",
+    };
+  }
+
+  if (request.environment === "LIVE") {
+    const testedTag = testedTagFor(request.source, expectedSha);
+    const testedTarget = await readTagTargetViaApi(
+      config.repository,
+      testedTag,
+      token,
+      fetchImpl,
+    );
+    if (testedTarget.sha !== expectedSha) {
+      return {
+        kind: "blocked",
+        stage: "source",
+        reason:
+          `لم يثبت نجاح Snapshot ${expectedSha.slice(0, 7)} على TEST (الوسم ${testedTag} غير موجود أو لا يطابقه) — ` +
+          "اختبر نفس الـSHA على TEST أولًا.",
+      };
+    }
+  }
+
+  const runningNow = await fetchLatestRunState(
+    request.environment,
+    config,
+    token,
+    fetchImpl,
+  );
+  if (runningNow.state === "running") {
+    return {
+      kind: "blocked",
+      stage: "target",
+      reason:
+        `يوجد تحديث قيد التنفيذ الآن على ${environmentLabel(request.environment)} ` +
+        `(فرع ${config.branch}) — انتظر اكتماله قبل طلب تحديث آخر.`,
+    };
+  }
+
+  return postDispatch(
+    config,
+    token,
+    `أُرسل طلب نشر Snapshot ${expectedSha.slice(0, 7)} (${request.source}) إلى ${environmentLabel(request.environment)} ` +
+      `عبر ${config.workflowFile} على الفرع ${config.branch}. سيُستخدم نفس الـSHA في الـRollout؛ هذا الطلب لا يثبت اكتمال النشر.`,
     expectedSha,
     fetchImpl,
     { source: request.source, expected_sha: expectedSha },
