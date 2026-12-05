@@ -29,52 +29,63 @@ jobs:
   deploy-live:
     name: App Hosting LIVE rollout
     runs-on: ubuntu-latest
-    # Production protection: when the repository defines a `live` environment
-    # with required reviewers, this job waits for that approval. It does NOT
-    # replace the ref/SHA guards below.
     environment: live
-    # Hard guard: LIVE accepts ONLY the two approved design refs.
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
 
     steps:
       - name: Resolve approved target
         id: approval
+        env:
+          SOURCE: ${{ inputs.source }}
+          EXPECTED: ${{ inputs.expected_sha }}
+          DISPATCH_REF: ${{ github.ref }}
+          DISPATCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          SOURCE="${{ inputs.source }}"
-          EXPECTED="${{ inputs.expected_sha }}"
-          if [ -z "$SOURCE" ]; then SOURCE="OLD"; fi
+
+          SOURCE="${SOURCE:-OLD}"
+
           if [ -z "$EXPECTED" ]; then
-            # LEGACY path (no inputs): only main may deploy, and the rollout
-            # uses the dispatched tip exactly as before.
-            if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            # Legacy path: OLD/main only.
+            if [ "$DISPATCH_REF" != "refs/heads/main" ]; then
               echo "::error::legacy LIVE deploy must run on main only."
               exit 1
             fi
+
             if [ "$SOURCE" != "OLD" ]; then
               echo "::error::legacy LIVE deploy only supports OLD/main."
               exit 1
             fi
-            echo "commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+            echo "commit=$DISPATCH_SHA" >> "$GITHUB_OUTPUT"
             echo "design_verified=false" >> "$GITHUB_OUTPUT"
-            echo "=== LEGACY LIVE: deploying ${{ github.sha }} from ${{ github.ref }} ==="
+            echo "=== LEGACY LIVE: deploying $DISPATCH_SHA from $DISPATCH_REF ==="
             exit 0
           fi
-          if ! echo "$EXPECTED" | grep -Eq '^[0-9a-f]{40}$'; then
+
+          if ! [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::expected_sha must be a full 40-hex commit SHA."
             exit 1
           fi
-          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "$SOURCE" != "OLD" ]; then
+
+          if [ "$DISPATCH_REF" = "refs/heads/main" ] && [ "$SOURCE" != "OLD" ]; then
             echo "::error::main is the OLD design only."
             exit 1
           fi
-          if [ "${{ github.ref }}" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
+
+          if [ "$DISPATCH_REF" = "refs/heads/test/unified-gateway-ui-only" ] && [ "$SOURCE" != "NEW" ]; then
             echo "::error::test/unified-gateway-ui-only is the NEW design only."
             exit 1
           fi
+
           echo "commit=$EXPECTED" >> "$GITHUB_OUTPUT"
           echo "design_verified=true" >> "$GITHUB_OUTPUT"
-          echo "=== DESIGN LIVE: $SOURCE from ${{ github.ref }} at $EXPECTED ==="
+          echo "design=$SOURCE" >> "$GITHUB_OUTPUT"
+          echo "expected_sha=$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "snapshot_tag=rwqan-snapshot/$SOURCE/$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "tested_tag=rwqan-tested/$SOURCE/$EXPECTED" >> "$GITHUB_OUTPUT"
+
+          echo "=== DESIGN LIVE: $SOURCE at $EXPECTED ==="
 
       - name: Check WIF configuration
         id: auth
@@ -82,6 +93,7 @@ jobs:
           HAS_WIF_PROVIDER: ${{ secrets.WIF_PROVIDER != '' }}
           HAS_WIF_SA: ${{ secrets.WIF_SERVICE_ACCOUNT != '' }}
         run: |
+          set -euo pipefail
           if [ "$HAS_WIF_PROVIDER" = "true" ] && [ "$HAS_WIF_SA" = "true" ]; then
             echo "mode=wif" >> "$GITHUB_OUTPUT"
           else
@@ -89,34 +101,61 @@ jobs:
             exit 1
           fi
 
-      # Design-aware path: verify the approved SHA belongs to the dispatched ref
-      # with FULL history, then build exactly that SHA.
-      - name: Check out dispatched ref for ancestry verification
+      # Fetch the exact Snapshot and tested tags. No branch ancestry assumption.
+      - name: Fetch repository tags for Snapshot verification
         if: steps.approval.outputs.design_verified == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
+          fetch-tags: true
 
-      - name: Verify approved SHA belongs to the dispatched ref
+      - name: Verify Snapshot tag and LIVE tested tag
         if: steps.approval.outputs.design_verified == 'true'
+        env:
+          EXPECTED: ${{ steps.approval.outputs.expected_sha }}
+          SNAPSHOT_TAG: ${{ steps.approval.outputs.snapshot_tag }}
+          TESTED_TAG: ${{ steps.approval.outputs.tested_tag }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "${{ inputs.expected_sha }}^{commit}" 2>/dev/null; then
-            echo "::error::expected_sha is not present in the repository: ${{ inputs.expected_sha }}"
+
+          git fetch origin \
+            "refs/tags/$SNAPSHOT_TAG:refs/tags/$SNAPSHOT_TAG" \
+            || {
+              echo "::error::Snapshot tag not found: $SNAPSHOT_TAG"
+              exit 1
+            }
+
+          SNAPSHOT_COMMIT="$(git rev-parse "refs/tags/$SNAPSHOT_TAG^{commit}")"
+
+          if [ "$SNAPSHOT_COMMIT" != "$EXPECTED" ]; then
+            echo "::error::Snapshot tag SHA mismatch. Expected=$EXPECTED Actual=$SNAPSHOT_COMMIT"
             exit 1
           fi
-          if ! git merge-base --is-ancestor "${{ inputs.expected_sha }}" "${{ github.sha }}"; then
-            echo "::error::approved SHA is not part of the dispatched ref (expected=${{ inputs.expected_sha }}, ref tip=${{ github.sha }})."
+
+          git fetch origin \
+            "refs/tags/$TESTED_TAG:refs/tags/$TESTED_TAG" \
+            || {
+              echo "::error::LIVE requires a matching successful TEST tag: $TESTED_TAG"
+              exit 1
+            }
+
+          TESTED_COMMIT="$(git rev-parse "refs/tags/$TESTED_TAG^{commit}")"
+
+          if [ "$TESTED_COMMIT" != "$EXPECTED" ]; then
+            echo "::error::TESTED tag SHA mismatch. Expected=$EXPECTED Actual=$TESTED_COMMIT"
             exit 1
           fi
-          echo "=== Verified ${{ inputs.expected_sha }} is part of ${{ github.ref }} ==="
+
+          echo "Snapshot tag verified: $SNAPSHOT_COMMIT"
+          echo "TEST evidence verified: $TESTED_COMMIT"
+          echo "=== Exact Snapshot and TEST SHA verified ==="
 
       - name: Check out exact approved SHA
         if: steps.approval.outputs.design_verified == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.expected_sha }}
+          ref: ${{ steps.approval.outputs.commit }}
           fetch-depth: 1
 
       # Legacy path: check out the dispatched ref exactly as before.
@@ -145,16 +184,19 @@ jobs:
           echo "=== Project ID ==="
           gcloud config get-value project
           echo "=== Project number ==="
-          gcloud projects describe $(gcloud config get-value project) --format="value(projectNumber)"
+          gcloud projects describe "$(gcloud config get-value project)" --format="value(projectNumber)"
           echo "=== Firebase App Hosting API status ==="
           gcloud services list --filter="name:firebaseapphosting.googleapis.com" --format="value(name,state)" || true
           echo "=== Service Usage roles ==="
-          gcloud projects get-iam-policy $(gcloud config get-value project) \
+          gcloud projects get-iam-policy "$(gcloud config get-value project)" \
             --filter="bindings.role:roles/serviceusage.serviceUsageConsumer OR bindings.role:roles/serviceusage.serviceUsageAdmin" \
             --format="value(bindings.role,bindings.members[])" || true
 
       - name: Create App Hosting LIVE rollout
+        env:
+          DEPLOY_COMMIT: ${{ steps.approval.outputs.commit }}
         run: |
+          set -euo pipefail
           firebase -P rwqan-757 -c firebase.json apphosting:rollouts:create rwqan \
-            --git-commit ${{ steps.approval.outputs.commit }} \
+            --git-commit "$DEPLOY_COMMIT" \
             --force
