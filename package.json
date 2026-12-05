@@ -4,7 +4,7 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "dev": "cross-env NODE_ENV=development tsx server/index.ts",
+    "dev": "cross-env NODE_ENV=development tsx watch --clear-screen=false --exclude .next --exclude dist --exclude logs --exclude test-results --exclude reports --exclude .firebase --include next.config.ts --include .env.development.local server/index.ts",
     "build": "cross-env NODE_OPTIONS=--max-old-space-size=4096 next build && tsc --project tsconfig.server.json && node scripts/write-dist-package.cjs",
     "smoke:start": "node scripts/smoke-built-server.cjs",
     "start": "cross-env NODE_ENV=production node dist/server/index.js",

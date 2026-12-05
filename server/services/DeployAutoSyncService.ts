@@ -28,6 +28,7 @@ import {
   classifyPath,
   parseStatusChanges,
 } from "./DeployGitPushService";
+import { TEST_PUBLISH_OLD_DESIGN_BRANCH } from "../config/testPublishSources";
 
 /**
  * RWQAN DEPLOY — one-click TEST/LIVE synchronisation.
@@ -536,6 +537,35 @@ async function remoteShaFor(
   return raw.split("\t")[0]?.trim() || null;
 }
 
+async function hasStagedChanges(
+  cwd: string,
+  deps: DeployAutoSyncDependencies
+): Promise<boolean> {
+  // Exit 0 = nothing staged; exit 1 = staged changes. Any other failure is
+  // treated as "changes may exist" so callers still fail closed.
+  try {
+    await deps.run(["diff", "--cached", "--quiet"], cwd);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+async function commitPathsIfChanged(
+  cwd: string,
+  paths: string[],
+  message: string,
+  deps: DeployAutoSyncDependencies
+): Promise<{ sha: string; committed: boolean }> {
+  await deps.run(["add", "-A", "--", ...paths], cwd);
+  const headBefore = await deps.run(["rev-parse", "HEAD"], cwd);
+  if (!(await hasStagedChanges(cwd, deps))) {
+    return { sha: headBefore, committed: false };
+  }
+  const sha = await commitPaths(cwd, paths, message, deps);
+  return { sha, committed: true };
+}
+
 async function commitPaths(
   cwd: string,
   paths: string[],
@@ -828,6 +858,370 @@ export async function runTestAutoSync(
       changeCount: 0,
       detail: message,
     });
+  }
+}
+
+// ── OLD design → dedicated TEST branch (never main) ─────────────────────────
+
+export interface RunOldDesignTestSyncInput {
+  /** OLD working tree (main) that holds the user's changes. READ-ONLY source. */
+  oldWorkspace: string;
+  /** Repository root used for worktree commands. */
+  repoRoot: string;
+  /** Dedicated worktree checked out on `test/old-design`. */
+  worktreePath: string;
+  dependencies?: Partial<DeployAutoSyncDependencies>;
+}
+
+/** Unquote a git status path (only the surrounding quotes). */
+function unquoteStatusPath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/** Map newPath → oldPath for rename entries (`R  old -> new`). */
+function renamePairsFromStatus(output: string): Map<string, string> {
+  const pairs = new Map<string, string>();
+  for (const rawLine of (output ?? "").split(/\r?\n/)) {
+    if (!rawLine.includes(" -> ")) continue;
+    const filePart = rawLine.slice(3);
+    const [oldPart, newPart] = filePart.split(" -> ");
+    if (!oldPart || !newPart) continue;
+    pairs.set(unquoteStatusPath(newPart), unquoteStatusPath(oldPart));
+  }
+  return pairs;
+}
+
+/**
+ * Mirror the OLD working-tree changes into the dedicated TEST branch
+ * `test/old-design` and push it — WITHOUT ever touching `main`.
+ *
+ * Safety:
+ *  - Only non-artifact, non-secret paths are mirrored.
+ *  - The dedicated worktree must be clean before mirroring; otherwise the sync
+ *    fails with an explicit conflict instead of overwriting local work.
+ *  - Typecheck + tests run against the OLD workspace (which has node_modules)
+ *    BEFORE any file in the target worktree is modified.
+ *  - `main` is never checked out, written to, or pushed by this function.
+ */
+export async function runOldDesignTestSync(
+  input: RunOldDesignTestSyncInput
+): Promise<DeployBranchPushResult> {
+  const deps = withDeps(input.dependencies);
+  const environment: DeployEnvironment = "TEST";
+  const branch = TEST_PUBLISH_OLD_DESIGN_BRANCH;
+  const stages: DeployUploadStageResult[] = [];
+
+  const finalize = (outcome: {
+    ok: boolean;
+    pushed: boolean;
+    skipped: boolean;
+    commitSha: string | null;
+    remoteSha: string | null;
+    commitMessage: string | null;
+    commitUrl: string | null;
+    changeCount: number;
+    detail: string;
+  }): DeployBranchPushResult => {
+    const failed = stages.find((entry) => entry.status === "failed");
+    return {
+      environment,
+      ok: outcome.ok && !failed,
+      pushed: outcome.pushed,
+      skipped: outcome.skipped,
+      branch,
+      localSha: outcome.commitSha,
+      remoteSha: outcome.remoteSha,
+      pushedSha: outcome.pushed ? outcome.commitSha : null,
+      commitSha: outcome.commitSha,
+      commitMessage: outcome.commitMessage,
+      commitUrl: outcome.commitUrl,
+      changeCount: outcome.changeCount,
+      detail: outcome.detail,
+      stage: failed ? failed.stage : "final",
+      stages,
+    };
+  };
+
+  const baseOutcome = {
+    pushed: false,
+    skipped: false,
+    commitSha: null,
+    remoteSha: null,
+    commitMessage: null,
+    commitUrl: null,
+    changeCount: 0,
+  } as const;
+
+  try {
+    // 1) Ensure the dedicated branch exists (created from main on first use).
+    const branchExists = await deps
+      .run(["rev-parse", "--verify", `refs/heads/${branch}`], input.repoRoot)
+      .catch(() => "");
+    if (!branchExists) {
+      await deps.run(["branch", branch, "main"], input.repoRoot);
+      stages.push(stage("connection", "ok", `أُنشئ الفرع ${branch} من main (بدون دفع).`));
+    } else {
+      stages.push(stage("connection", "ok", "اتصال بمستودع Git متاح."));
+    }
+
+    // 2) Ensure the dedicated worktree exists and is on the dedicated branch.
+    let worktreeReady = false;
+    try {
+      const current = await deps.run(
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        input.worktreePath
+      );
+      worktreeReady = current === branch;
+    } catch {
+      worktreeReady = false;
+    }
+    if (!worktreeReady) {
+      await deps.run(
+        ["worktree", "add", input.worktreePath, branch],
+        input.repoRoot
+      );
+    }
+    const currentBranchNow = await deps.run(
+      ["rev-parse", "--abbrev-ref", "HEAD"],
+      input.worktreePath
+    );
+    if (currentBranchNow !== branch) {
+      const message = `مساحة ${branch} على الفرع ${currentBranchNow} بدل ${branch}.`;
+      stages.push(stage("branch", "failed", message));
+      return finalize({ ...baseOutcome, ok: false, detail: message });
+    }
+    stages.push(stage("branch", "ok", `الفرع ${branch} مطابق.`));
+
+    // 3) Collect the OLD working-tree changes (source is never modified).
+    const statusOutput = await deps.run(
+      ["status", "--porcelain", "--untracked-files=all"],
+      input.oldWorkspace
+    );
+    const parsed = parseStatusChanges(statusOutput);
+    const renamePairs = renamePairsFromStatus(statusOutput);
+    const changes: DeployUploadChange[] = [];
+    for (const change of parsed) {
+      let blocked = isSecretFileName(change.path);
+      if (!blocked && change.kind !== "deleted") {
+        const content = await deps
+          .readTextFile(path.resolve(input.oldWorkspace, change.path))
+          .catch(() => null);
+        if (content && secretContentDetectedIn(content, change.path)) blocked = true;
+      }
+      const category = classifyPath(change.path, blocked);
+      changes.push({
+        path: change.path,
+        kind: change.kind,
+        category,
+        blocked,
+        selectedByDefault: !blocked && category !== "artifacts",
+      });
+    }
+    const sensitive = changes.filter((change) => change.blocked);
+    if (sensitive.length > 0) {
+      const message = `توجد ملفات حساسة (${sensitive
+        .slice(0, 3)
+        .map((change) => change.path)
+        .join(", ")}) — أُوقفت المزامنة.`;
+      stages.push(stage("changes", "failed", message));
+      return finalize({ ...baseOutcome, ok: false, detail: message });
+    }
+    const selected = changes.filter(
+      (change) => change.category !== "artifacts" && !change.blocked
+    );
+
+    // 3b) Unpushed commits on the dedicated branch also count as pending work.
+    const headBefore = await deps
+      .run(["rev-parse", "HEAD"], input.worktreePath)
+      .catch(() => "");
+    const remoteShaBefore = await remoteShaFor(input.worktreePath, branch, deps);
+    let aheadCount = 0;
+    if (remoteShaBefore) {
+      const raw = await deps
+        .run(
+          ["rev-list", "--left-right", "--count", `HEAD...${remoteShaBefore}`],
+          input.worktreePath
+        )
+        .catch(() => "");
+      const [ahead] = raw.trim().split(/\s+/).map(Number);
+      if (Number.isFinite(ahead)) aheadCount = ahead;
+    }
+
+    if (selected.length === 0 && aheadCount === 0) {
+      const sha = headBefore || remoteShaBefore || "";
+      const detail = `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch}${sha ? ` عند ${sha.slice(0, 7)}` : ""}.`;
+      stages.push(stage("changes", "ok", detail));
+      return finalize({
+        ...baseOutcome,
+        ok: true,
+        skipped: true,
+        commitSha: sha || null,
+        remoteSha: sha || null,
+        detail,
+      });
+    }
+
+    if (selected.length === 0) {
+      stages.push(
+        stage("changes", "ok", `توجد ${aheadCount} Commits غير مرفوعة على ${branch}.`)
+      );
+    } else {
+      stages.push(stage("changes", "ok", `${selected.length} ملف من OLD.`));
+
+      // 4) Conflict guard: the dedicated worktree must be clean.
+      const targetStatus = await deps.run(
+        ["status", "--porcelain", "--untracked-files=all"],
+        input.worktreePath
+      );
+      if (targetStatus.trim().length > 0) {
+        const message = `مساحة ${branch} تحتوي تغييرات محلية غير مرفوعة — أُوقفت المزامنة لتفادي التعارض.`;
+        stages.push(stage("changes", "failed", message));
+        return finalize({ ...baseOutcome, ok: false, detail: message });
+      }
+    }
+
+    // 5) Checks on the OLD workspace BEFORE modifying the target worktree.
+    const typecheck = await deps.checks.typecheck(input.oldWorkspace);
+    const tests = await deps.checks.tests(input.oldWorkspace);
+    if (!typecheck.ok || !tests.ok) {
+      const failed = !typecheck.ok ? typecheck : tests;
+      const message = `فشل الفحص: ${failed.detail}`;
+      stages.push(stage("checks", "failed", message));
+      return finalize({ ...baseOutcome, ok: false, detail: message });
+    }
+    stages.push(stage("checks", "ok", "نجح Typecheck والاختبارات."));
+
+    // 6) Commit (mirrored changes) + push on the dedicated branch only.
+    let commitSha: string;
+    let commitMessage: string | null = null;
+    let commitCreated = false;
+    let changeCount = 0;
+    if (selected.length > 0) {
+      const extraPaths: string[] = [];
+      for (const change of selected) {
+        const targetPath = path.resolve(input.worktreePath, change.path);
+        if (change.kind === "deleted") {
+          await deps.deleteFile(targetPath);
+          continue;
+        }
+        const content = await deps.readTextFile(
+          path.resolve(input.oldWorkspace, change.path)
+        );
+        if (content === null) {
+          const message = `تعذّرت قراءة الملف ${change.path} من OLD.`;
+          stages.push(stage("commit", "failed", message));
+          return finalize({ ...baseOutcome, ok: false, detail: message });
+        }
+        await deps.writeTextFile(targetPath, content);
+        const oldPath = renamePairs.get(change.path);
+        if (oldPath) extraPaths.push(oldPath);
+      }
+
+      const counts = buildCounts(selected);
+      const message = `sync(TEST OLD): ${counts.total} ملف — ${branch}`;
+      const commit = await commitPathsIfChanged(
+        input.worktreePath,
+        [...selected.map((change) => change.path), ...extraPaths],
+        message,
+        deps
+      );
+      commitSha = commit.sha;
+      commitCreated = commit.committed;
+      if (commitCreated) {
+        commitMessage = message;
+        changeCount = selected.length;
+        stages.push(stage("commit", "ok", `تم إنشاء Commit ${commitSha.slice(0, 7)}.`));
+      } else {
+        stages.push(
+          stage("commit", "skipped", "لا تغييرات staged جديدة — لم يُنشأ Commit فارغ.")
+        );
+      }
+    } else {
+      commitSha = headBefore;
+      stages.push(stage("commit", "skipped", "لا تغييرات جديدة — رفع Commits موجودة."));
+    }
+
+    // A retry after a successful sync has no staged delta. Never create an
+    // empty commit: compare with the remote target first and fail closed if the
+    // local branch is behind (or has diverged).
+    if (!commitCreated) {
+      if (remoteShaBefore && commitSha === remoteShaBefore) {
+        const detail = `لا توجد تحديثات جديدة، نسخة TEST متزامنة بالفعل — OLD → ${branch} عند ${commitSha.slice(0, 7)}.`;
+        stages.push(stage("verify", "ok", detail));
+        return finalize({
+          ok: true,
+          pushed: false,
+          skipped: true,
+          commitSha,
+          remoteSha: remoteShaBefore,
+          commitMessage: null,
+          commitUrl: null,
+          changeCount: 0,
+          detail,
+        });
+      }
+      if (remoteShaBefore) {
+        const raw = await deps
+          .run(
+            ["rev-list", "--left-right", "--count", `HEAD...${remoteShaBefore}`],
+            input.worktreePath
+          )
+          .catch(() => "");
+        const [aheadRaw, behindRaw] = raw.trim().split(/\s+/).map(Number);
+        const ahead = Number.isFinite(aheadRaw) ? aheadRaw : 0;
+        const behind = Number.isFinite(behindRaw) ? behindRaw : 0;
+        if (behind > 0) {
+          const detail = `الحالة مختلفة: الفرع المحلي ${branch} متأخر عن origin/${branch} (خلف ${behind}، أمام ${ahead}). لم يُنشأ Commit ولم يُنفّذ Push.`;
+          stages.push(stage("verify", "failed", detail));
+          return finalize({
+            ...baseOutcome,
+            ok: false,
+            commitSha,
+            remoteSha: remoteShaBefore,
+            detail,
+          });
+        }
+      }
+    }
+
+    const pushed = await pushAndVerify(input.worktreePath, branch, commitSha, deps);
+    stages.push(stage("push", pushed.ok ? "ok" : "failed", pushed.detail));
+    if (!pushed.ok) {
+      return finalize({
+        ...baseOutcome,
+        ok: false,
+        commitSha,
+        commitMessage,
+        detail: pushed.detail,
+      });
+    }
+    stages.push(stage("verify", "ok", pushed.detail));
+
+    const remoteUrl = await deps
+      .run(["config", "--get", "remote.origin.url"], input.worktreePath)
+      .catch(() => "");
+    return finalize({
+      ok: true,
+      pushed: true,
+      skipped: false,
+      commitSha,
+      remoteSha: pushed.remoteSha,
+      commitMessage,
+      commitUrl: commitUrlFor(remoteUrl, commitSha),
+      changeCount,
+      detail: commitCreated
+        ? `تمت مزامنة OLD إلى ${branch} ورفع Commit ${commitSha.slice(0, 7)}.`
+        : `تم رفع Commits موجودة على ${branch} عند ${commitSha.slice(0, 7)} دون إنشاء Commit جديد.`,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? shortDetail(error.message) : "خطأ غير معروف";
+    stages.push(stage("final", "failed", message));
+    return finalize({ ...baseOutcome, ok: false, detail: message });
   }
 }
 

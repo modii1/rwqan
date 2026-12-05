@@ -1,8 +1,6 @@
 import { Router, type Request, type Response } from "express";
-import {
-  DEV_FIREBASE_PROJECT_ID,
-  getFirebaseProjectId,
-} from "../config/runtimeEnvironment";
+import { getFirebaseProjectId } from "../config/runtimeEnvironment";
+import { DEPLOY_DEV_PROJECT_ID } from "../config/deployTarget";
 import {
   resolveDeployVersionInfo,
   type DeployVersionInfo,
@@ -13,9 +11,9 @@ import {
  * (DeployHealthService.DEPLOY_VERSION_PATH === "/api/deploy-version").
  *
  * Design constraints:
- *  - Served only when the active Firebase project is the isolated DEV project
- *    (`rwqan-sa-dev`). On any other project (including production `rwqan-757`)
- *    it returns 404, so the production origin never exposes its commit.
+ *  - Served only when the active Firebase project is the approved TEST backend
+ *    project (`rwqan-757` / backend `rwqan-backend`). On any other project it
+ *    returns 404, so the production origin never exposes its commit.
  *  - Reads the commit from server-side sources only (env / local Git); it never
  *    reads a client-provided value. When the identity cannot be established the
  *    commit is `null` and the probe fails closed.
@@ -45,7 +43,7 @@ export function createDeployVersionRouter(
     res.set("X-Robots-Tag", "noindex, nofollow, noarchive");
     res.set("X-Content-Type-Options", "nosniff");
 
-    if (projectId() !== DEV_FIREBASE_PROJECT_ID) {
+    if (projectId() !== DEPLOY_DEV_PROJECT_ID) {
       return res.status(404).json({ error: "not_found" });
     }
 

@@ -18,8 +18,8 @@ import {
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
 const BACKEND: AppHostingBackendRef = {
-  projectId: "rwqan-sa-dev",
-  backendId: "rwqan-dev-backend",
+  projectId: "rwqan-757",
+  backendId: "rwqan-backend",
   location: "us-central1",
 };
 const NOW = () => "2026-01-01T00:00:00.000Z";

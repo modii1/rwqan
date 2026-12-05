@@ -33,8 +33,18 @@ import type { resolveDeployWorkspace } from "../../services/DeployWorkspace";
 import type {
   runLiveSync,
   runLiveSyncPreflight,
+  runOldDesignTestSync,
   runTestAutoSync,
 } from "../../services/DeployAutoSyncService";
+import type {
+  dispatchLiveDesignDeployWorkflow,
+  dispatchTestDeployWorkflow,
+} from "../../services/DeployGhWorkflowService";
+import { DEPLOY_GITHUB_TOKEN_ENV_KEY } from "../../services/GitHubAuthService";
+
+// Test-only credential shape. Never printed and never used against GitHub.
+process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] =
+  "test_token_" + "suite".repeat(8);
 import {
   getApprovedUploadBranch,
   type DeploySyncPreflight,
@@ -117,13 +127,13 @@ function deployingExecutor(
       detail: "نشر حقيقي متحقَّق منه.",
       blocked: false,
       stage: null,
-      target: "rwqan-sa-dev",
-      releaseRef: "rwqan-dev-backend:abcdef0",
+      target: "rwqan-757",
+      releaseRef: "rwqan-backend:abcdef0",
       verify: okVerification(),
       buildSource: {
         attempted: true,
         ok: true,
-        backend: "rwqan-dev-backend",
+        backend: "rwqan-backend",
         expectedCommit: "server123",
         reportedCommit: "server123",
         sourceKind: "codebase",
@@ -156,6 +166,10 @@ function buildApp(
     runBranchSwitch?: typeof runBranchSwitch;
     resolveWorkspace?: typeof resolveDeployWorkspace;
     runTestSync?: typeof runTestAutoSync;
+    runOldDesignSync?: typeof runOldDesignTestSync;
+    legacyBranchSync?: boolean;
+    dispatchTest?: typeof dispatchTestDeployWorkflow;
+    dispatchLiveDesign?: typeof dispatchLiveDesignDeployWorkflow;
     runLivePreflight?: typeof runLiveSyncPreflight;
     runLiveSync?: typeof runLiveSync;
   } = {},
@@ -192,6 +206,10 @@ function buildApp(
       runBranchSwitchPreview: options.runBranchSwitchPreview,
       runBranchSwitch: options.runBranchSwitch,
       runTestSync: options.runTestSync,
+      runOldDesignSync: options.runOldDesignSync,
+      legacyBranchSync: options.legacyBranchSync ?? true,
+      dispatchTest: options.dispatchTest,
+      dispatchLiveDesign: options.dispatchLiveDesign,
       runLivePreflight: options.runLivePreflight,
       runLiveSync: options.runLiveSync,
       resolveWorkspace:
@@ -559,12 +577,12 @@ function successfulRestore(): DeployRestoreOutcome {
     detail: "استعادة حقيقية عبر الاستضافة لـcommit محدد.",
     blocked: false,
     stage: null,
-    target: "rwqan-sa-dev",
-    releaseRef: `rwqan-dev-backend:${FAKE_SHA.slice(0, 7)}`,
+    target: "rwqan-757",
+    releaseRef: `rwqan-backend:${FAKE_SHA.slice(0, 7)}`,
     buildSource: {
       attempted: true,
       ok: true,
-      backend: "rwqan-dev-backend",
+      backend: "rwqan-backend",
       expectedCommit: FAKE_SHA,
       reportedCommit: FAKE_SHA,
       sourceKind: "codebase",
@@ -681,7 +699,7 @@ test("a failed real restore reports 502 and never a restored release", async () 
       buildSource: {
         attempted: true,
         ok: false,
-        backend: "rwqan-dev-backend",
+        backend: "rwqan-backend",
         expectedCommit: FAKE_SHA,
         reportedCommit: null,
         sourceKind: "unknown",
@@ -766,8 +784,8 @@ test("a LIVE-source release can be restored to TEST; a failed rollout is never f
         restored: false,
         blocked: false,
         stage: "deploy",
-        detail: "فشل إنشاء rollout للاستعادة على rwqan-dev-backend (رمز الخروج: 1).",
-        target: "rwqan-sa-dev",
+        detail: "فشل إنشاء rollout للاستعادة على rwqan-backend (رمز الخروج: 1).",
+        target: "rwqan-757",
       };
     },
   };
@@ -1074,13 +1092,13 @@ test("the publish route forwards approval and the client-confirmed target to the
         detail: "نشر حقيقي متحقَّق منه.",
         blocked: false,
         stage: null,
-        target: "rwqan-sa-dev",
-        releaseRef: "rwqan-dev-backend:abcdef0",
+        target: "rwqan-757",
+        releaseRef: "rwqan-backend:abcdef0",
         verify: okVerification(),
         buildSource: {
           attempted: true,
           ok: true,
-          backend: "rwqan-dev-backend",
+          backend: "rwqan-backend",
           expectedCommit: "server123",
           reportedCommit: "server123",
           sourceKind: "codebase",
@@ -1096,11 +1114,11 @@ test("the publish route forwards approval and the client-confirmed target to the
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "1.0.0", approve: true, target: "rwqan-sa-dev" }),
+      body: JSON.stringify({ version: "1.0.0", approve: true, target: "rwqan-757", source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(res.status, 201);
     assert.equal(seen.approval, true);
-    assert.equal(seen.requestedTarget, "rwqan-sa-dev");
+    assert.equal(seen.requestedTarget, "rwqan-757");
     assert.equal(seen.environment, "TEST");
   });
 });
@@ -1114,7 +1132,7 @@ test("a blocked real publish is refused with 409 and audited as publish_blocked"
       detail: "النشر الحقيقي يتطلب موافقة إدارية صريحة.",
       blocked: true,
       stage: "approval",
-      target: "rwqan-sa-dev",
+      target: "rwqan-757",
     }),
     restore: async () => ({ restored: false, detail: "sim" }),
   };
@@ -1146,7 +1164,7 @@ test("a real publish that fails at a stage reports 502 with the stage and no rel
       detail: "فشل بناء الإصدار قبل النشر. (رمز الخروج: 2)",
       blocked: false,
       stage: "build",
-      target: "rwqan-sa-dev",
+      target: "rwqan-757",
     }),
     restore: async () => ({ restored: false, detail: "sim" }),
   };
@@ -1156,7 +1174,7 @@ test("a real publish that fails at a stage reports 502 with the stage and no rel
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "1.0.0", approve: true }),
+      body: JSON.stringify({ version: "1.0.0", approve: true, source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(res.status, 502);
     const body = (await res.json()) as any;
@@ -1175,14 +1193,14 @@ test("a verified real publish is recorded with target, ref and post-deploy verif
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "1.0.0", approve: true }),
+      body: JSON.stringify({ version: "1.0.0", approve: true, source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(res.status, 201);
     const body = (await res.json()) as any;
     assert.equal(body.release.deployed, true);
     assert.equal(body.release.simulated, false);
-    assert.equal(body.release.deployTarget, "rwqan-sa-dev");
-    assert.equal(body.release.deployRef, "rwqan-dev-backend:abcdef0");
+    assert.equal(body.release.deployTarget, "rwqan-757");
+    assert.equal(body.release.deployRef, "rwqan-backend:abcdef0");
     assert.equal(body.release.postDeploy.ok, true);
     assert.equal(body.audit.action, "publish");
   });
@@ -1196,7 +1214,7 @@ test("a real deploy with no explicit version carries a real (non-prototype) vers
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ approve: true }),
+      body: JSON.stringify({ approve: true, source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(res.status, 201);
     const body = (await res.json()) as any;
@@ -1342,7 +1360,7 @@ test("a real publish whose post-deploy verification fails is never recorded as d
       detail: "ادعى النشر لكن التحقق فشل.",
       blocked: false,
       stage: "verify",
-      target: "rwqan-sa-dev",
+      target: "rwqan-757",
       verify: {
         attempted: true,
         reachable: true,
@@ -1365,7 +1383,7 @@ test("a real publish whose post-deploy verification fails is never recorded as d
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "1.0.0", approve: true }),
+      body: JSON.stringify({ version: "1.0.0", approve: true, source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(res.status, 502);
     const body = (await res.json()) as any;
@@ -1488,13 +1506,13 @@ test("a second concurrent publish is refused with 409 DEPLOY_PUBLISH_IN_PROGRESS
         detail: "نشر حقيقي متحقَّق منه.",
         blocked: false,
         stage: null,
-        target: "rwqan-sa-dev",
-        releaseRef: "rwqan-dev-backend:abc",
+        target: "rwqan-757",
+        releaseRef: "rwqan-backend:abc",
         verify: okVerification(),
         buildSource: {
           attempted: true,
           ok: true,
-          backend: "rwqan-dev-backend",
+          backend: "rwqan-backend",
           expectedCommit: "server123",
           reportedCommit: "server123",
           sourceKind: "codebase",
@@ -1511,14 +1529,14 @@ test("a second concurrent publish is refused with 409 DEPLOY_PUBLISH_IN_PROGRESS
     const first = fetch(url, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ approve: true, version: "p1" }),
+      body: JSON.stringify({ approve: true, version: "p1", source: "NEW", expectedSha: FAKE_SHA }),
     });
     // The first request holds the single-flight lock while its executor pends.
     await new Promise((resolve) => setTimeout(resolve, 50));
     const second = await fetch(url, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ approve: true, version: "p2" }),
+      body: JSON.stringify({ approve: true, version: "p2", source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(second.status, 409);
     assert.equal(
@@ -1572,19 +1590,24 @@ test("publish refuses a client-supplied environment that conflicts with the serv
   });
 });
 
-test("a LIVE publish is NOT gated by Firebase auth: it reaches the executor and fails closed", async () => {
+test("a LIVE publish is NOT gated by Firebase auth: design dispatch fails closed", async () => {
   // Clear the globally-set credentials so this test simulates no auth.
   await __test_clearAllDeployCredentials();
 
   const store = new InMemoryDeploySystemStore({ seed: true });
   const app = buildApp(store, {
     collectChecks: async () => passingReport(),
+    dispatchLiveDesign: (async () => ({
+      kind: "blocked",
+      stage: "target",
+      reason: "GitHub LIVE blocked (test)",
+    })) as never,
   });
 
   await withServer(app, async (base) => {
-    // LIVE publishes are dispatched to GitHub Actions and never run the
+    // LIVE publishes are design-aware GitHub dispatches and never run the
     // Firebase CLI, so the Firebase OAuth gate must NEVER fire (no 403): the
-    // publish reaches the executor and fails closed there.
+    // publish reaches the design-aware dispatch and fails closed there.
     const toLive = await fetch(`${base}/api/admin/deploy/environment`, {
       method: "POST",
       headers: ADMIN_HEADERS,
@@ -1596,7 +1619,13 @@ test("a LIVE publish is NOT gated by Firebase auth: it reaches the executor and 
     const res = await fetch(url, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "auth-test", approve: true, environment: "LIVE" }),
+      body: JSON.stringify({
+        version: "auth-test",
+        approve: true,
+        environment: "LIVE",
+        source: "OLD",
+        expectedSha: FAKE_SHA,
+      }),
     });
     assert.notEqual(res.status, 403);
     assert.equal(res.status, 409);
@@ -1675,7 +1704,7 @@ test("a TEST publish is NOT gated by Firebase auth: it reaches the executor and 
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "gh-only-test", approve: true, environment: "TEST" }),
+      body: JSON.stringify({ version: "gh-only-test", approve: true, environment: "TEST", source: "NEW", expectedSha: FAKE_SHA }),
     });
     // The auth gate MUST NOT return 403 DEPLOY_AUTH_REQUIRED for TEST.
     assert.notEqual(res.status, 403);
@@ -1715,7 +1744,7 @@ test("a TEST publish accepted by GitHub returns 202 without a release record", a
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "202-test", approve: true, environment: "TEST" }),
+      body: JSON.stringify({ version: "202-test", approve: true, environment: "TEST", source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.equal(res.status, 202);
     const body = await res.json();
@@ -1738,6 +1767,57 @@ test("a TEST publish accepted by GitHub returns 202 without a release record", a
   });
 });
 
+test("a TEST publish is refused without source, expected SHA, or with an unapproved OLD SHA", async () => {
+  const store = new InMemoryDeploySystemStore();
+  const app = buildApp(store);
+  await withServer(app, async (base) => {
+    const post = (body: Record<string, unknown>) =>
+      fetch(`${base}/api/admin/deploy/releases`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify(body),
+      });
+
+    const missingSource = await post({ approve: true, environment: "TEST" });
+    assert.equal(missingSource.status, 400);
+    assert.equal(
+      ((await missingSource.json()) as { code: string }).code,
+      "DEPLOY_SOURCE_REQUIRED",
+    );
+
+    const missingSha = await post({
+      approve: true,
+      environment: "TEST",
+      source: "NEW",
+    });
+    assert.equal(missingSha.status, 400);
+    assert.equal(
+      ((await missingSha.json()) as { code: string }).code,
+      "DEPLOY_EXPECTED_SHA_REQUIRED",
+    );
+
+    const shortSha = await post({
+      approve: true,
+      environment: "TEST",
+      source: "NEW",
+      expectedSha: FAKE_SHA.slice(0, 7),
+    });
+    assert.equal(shortSha.status, 400);
+
+    const oldMismatch = await post({
+      approve: true,
+      environment: "TEST",
+      source: "OLD",
+      expectedSha: FAKE_SHA,
+    });
+    assert.equal(oldMismatch.status, 409);
+    assert.equal(
+      ((await oldMismatch.json()) as { code: string }).code,
+      "DEPLOY_OLD_SHA_MISMATCH",
+    );
+  });
+});
+
 test("a REAL secret-scan failure still blocks a TEST dispatch", async () => {
   const store = new InMemoryDeploySystemStore();
   let executorCalled = false;
@@ -1757,7 +1837,7 @@ test("a REAL secret-scan failure still blocks a TEST dispatch", async () => {
     const res = await fetch(`${base}/api/admin/deploy/releases`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ version: "secret-fail", approve: true, environment: "TEST" }),
+      body: JSON.stringify({ version: "secret-fail", approve: true, environment: "TEST", source: "NEW", expectedSha: FAKE_SHA }),
     });
     assert.notEqual(res.status, 202);
     assert.equal(executorCalled, false, "a real secret finding must still stop the dispatch");
@@ -1976,13 +2056,14 @@ test("TEST sync endpoint runs the one-click sync and returns the result", async 
       called = true;
       return { ...FAKE_SYNC_RESULT, environment: "TEST", branch: "test/unified-gateway-ui-only" };
     },
+    dispatchTest: (async () => ({ kind: "accepted" }) as never) as never,
   });
 
   await withServer(app, async (base) => {
     const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
       method: "POST",
       headers: ADMIN_HEADERS,
-      body: JSON.stringify({ environment: "TEST" }),
+      body: JSON.stringify({ environment: "TEST", source: "NEW" }),
     });
     assert.equal(res.status, 200);
     const body = await res.json();
@@ -2151,5 +2232,529 @@ test("upload endpoint passes the approved paths and message to the pipeline", as
     assert.deepEqual(received.includePaths, ["src/a.ts"]);
     assert.equal(received.commitMessage, "رسالة مخصصة");
     assert.equal(body.workspace.path, "/repo");
+  });
+});
+
+// â”€â”€ Design-aware TEST sync + automatic single publish (Phase A) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+function designSyncResult(overrides: Partial<DeployBranchPushResult> = {}): DeployBranchPushResult {
+  const sha = "e".repeat(40);
+  return {
+    environment: "TEST",
+    ok: true,
+    pushed: true,
+    skipped: false,
+    branch: "test/old-design",
+    localSha: sha,
+    remoteSha: sha,
+    pushedSha: sha,
+    commitSha: sha,
+    commitMessage: "sync(TEST OLD)",
+    commitUrl: null,
+    changeCount: 2,
+    detail: "synced",
+    stage: "final",
+    stages: [],
+    ...overrides,
+  };
+}
+
+test("TEST sync with source OLD syncs test/old-design and dispatches exactly once", async () => {
+  let newSyncCalled = false;
+  const dispatches: Array<Record<string, unknown>> = [];
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runTestSync: async () => {
+      newSyncCalled = true;
+      return designSyncResult({ branch: "test/unified-gateway-ui-only" });
+    },
+    runOldDesignSync: async () => designSyncResult(),
+    dispatchTest: (async (request: Record<string, unknown>) => {
+      dispatches.push(request);
+      return { kind: "accepted", detail: "ok", branch: request.branch, commit: request.commit } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.design, "OLD");
+    assert.equal(body.branch, "test/old-design");
+    assert.equal(newSyncCalled, false);
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].source, "OLD");
+    assert.equal(dispatches[0].branch, "test/old-design");
+    assert.equal(dispatches[0].expectedSha, "e".repeat(40));
+  });
+});
+
+test("TEST sync with source NEW uses the NEW branch and dispatches once", async () => {
+  let oldSyncCalled = false;
+  const dispatches: Array<Record<string, unknown>> = [];
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runTestSync: async () =>
+      designSyncResult({ branch: "test/unified-gateway-ui-only" }),
+    runOldDesignSync: async () => {
+      oldSyncCalled = true;
+      return designSyncResult();
+    },
+    dispatchTest: (async (request: Record<string, unknown>) => {
+      dispatches.push(request);
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST", source: "NEW" }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.branch, "test/unified-gateway-ui-only");
+    assert.equal(oldSyncCalled, false);
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].source, "NEW");
+  });
+});
+
+test("a failed TEST sync never dispatches a publish", async () => {
+  let dispatched = 0;
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runOldDesignSync: async () =>
+      designSyncResult({ ok: false, pushed: false, detail: "checks failed", stage: "checks" }),
+    dispatchTest: (async () => {
+      dispatched += 1;
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.ok, false);
+    assert.equal(body.publish, null);
+    assert.equal(dispatched, 0);
+  });
+});
+
+test("a TEST sync with no changes reports it and never dispatches a publish", async () => {
+  let dispatched = 0;
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runOldDesignSync: async () =>
+      designSyncResult({
+        ok: true,
+        pushed: false,
+        skipped: true,
+        changeCount: 0,
+        detail: "no changes",
+      }),
+    dispatchTest: (async () => {
+      dispatched += 1;
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.skipped, true);
+    assert.equal(body.publish, null);
+    assert.equal(dispatched, 0);
+  });
+});
+
+test("publish-only retry dispatches without running the sync again", async () => {
+  let syncCalled = false;
+  const dispatches: Array<Record<string, unknown>> = [];
+  const sha = "f".repeat(40);
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runOldDesignSync: async () => {
+      syncCalled = true;
+      return designSyncResult();
+    },
+    dispatchTest: (async (request: Record<string, unknown>) => {
+      dispatches.push(request);
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({
+        environment: "TEST",
+        source: "OLD",
+        retryPublish: true,
+        expectedSha: sha,
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.retried, true);
+    assert.equal(syncCalled, false);
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].expectedSha, sha);
+    assert.equal(dispatches[0].branch, "test/old-design");
+  });
+});
+
+
+// â”€â”€ Phase B: design-aware LIVE publish (OLD/NEW â†’ LIVE) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+test("TEST publish passes the explicit DEPLOY_GITHUB_TOKEN to dispatchTest", async () => {
+  const previous = process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  const token = "test_token_" + "a".repeat(24);
+  process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = token;
+  let received: Record<string, string | undefined> | null = null;
+  try {
+    const app = buildApp(new InMemoryDeploySystemStore(), {
+      runOldDesignSync: async () => designSyncResult(),
+      dispatchTest: (async (
+        _request: Record<string, unknown>,
+        environment?: Record<string, string | undefined>,
+      ) => {
+        received = environment ?? null;
+        return { kind: "accepted" } as never;
+      }) as never,
+    });
+    await withServer(app, async (base) => {
+      const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(received?.[DEPLOY_GITHUB_TOKEN_ENV_KEY], token);
+    });
+  } finally {
+    if (previous === undefined) delete process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+    else process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = previous;
+  }
+});
+
+test("LIVE publish passes the explicit DEPLOY_GITHUB_TOKEN to dispatchLiveDesign", async () => {
+  const previous = process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  const token = "test_token_" + "b".repeat(24);
+  process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = token;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  let received: Record<string, string | undefined> | null = null;
+  try {
+    const app = buildApp(liveStore, {
+      productionDeployEnabled: () => true,
+      dispatchLiveDesign: (async (
+        _request: Record<string, unknown>,
+        environment?: Record<string, string | undefined>,
+      ) => {
+        received = environment ?? null;
+        return {
+          kind: "accepted",
+          detail: "ok",
+          branch: "main",
+          commit: FAKE_SHA,
+          actionsUrl: "https://github.com/modii1/rwqan/actions/workflows/deploy-live.yml",
+        } as never;
+      }) as never,
+    });
+    await withServer(app, async (base) => {
+      const res = await fetch(`${base}/api/admin/deploy/releases`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          environment: "LIVE",
+          approve: true,
+          source: "OLD",
+          expectedSha: FAKE_SHA,
+        }),
+      });
+      assert.equal(res.status, 202);
+      assert.equal(received?.[DEPLOY_GITHUB_TOKEN_ENV_KEY], token);
+    });
+  } finally {
+    if (previous === undefined) delete process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+    else process.env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = previous;
+  }
+});
+
+test("missing GitHub auth does not call dispatch and returns a clear 409", async () => {
+  const env = process.env as Record<string, string | undefined>;
+  const previousToken = env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  const previousNodeEnv = env.NODE_ENV;
+  delete env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+  env.NODE_ENV = "production";
+  let dispatched = 0;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  try {
+    const app = buildApp(liveStore, {
+      productionDeployEnabled: () => true,
+      dispatchLiveDesign: (async () => {
+        dispatched += 1;
+        return { kind: "accepted" } as never;
+      }) as never,
+    });
+    await withServer(app, async (base) => {
+      const res = await fetch(`${base}/api/admin/deploy/releases`, {
+        method: "POST",
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          environment: "LIVE",
+          approve: true,
+          source: "OLD",
+          expectedSha: FAKE_SHA,
+        }),
+      });
+      assert.equal(res.status, 409);
+      const body = await res.json();
+      assert.equal(body.code, "DEPLOY_GITHUB_AUTH_REQUIRED");
+      assert.match(body.error, /DEPLOY_GITHUB_TOKEN/);
+      assert.equal(dispatched, 0);
+    });
+  } finally {
+    if (previousToken === undefined) delete env[DEPLOY_GITHUB_TOKEN_ENV_KEY];
+    else env[DEPLOY_GITHUB_TOKEN_ENV_KEY] = previousToken;
+    if (previousNodeEnv === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = previousNodeEnv;
+  }
+});
+
+test("LIVE publish without an explicit source is refused before dispatch or local preflight", async () => {
+  let dispatched = 0;
+  let preflight = 0;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  const app = buildApp(liveStore, {
+    productionDeployEnabled: () => true,
+    runLivePreflight: async () => {
+      preflight += 1;
+      throw new Error("legacy preflight must not run for design-aware LIVE");
+    },
+    dispatchLiveDesign: (async () => {
+      dispatched += 1;
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/releases`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "LIVE", approve: true }),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.code, "DEPLOY_SOURCE_REQUIRED");
+    assert.equal(dispatched, 0);
+    assert.equal(preflight, 0);
+  });
+});
+
+test("LIVE publish with source OLD dispatches once to main (design-aware)", async () => {
+  const sha = "1".repeat(40);
+  const calls: Array<Record<string, unknown>> = [];
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  const app = buildApp(liveStore, {
+    productionDeployEnabled: () => true,
+    runLivePreflight: async () => {
+      throw new Error("legacy preflight must not run for design-aware LIVE");
+    },
+    dispatchLiveDesign: (async (request: Record<string, unknown>) => {
+      calls.push(request);
+      return {
+        kind: "accepted",
+        detail: "ok",
+        branch: "main",
+        commit: request.expectedSha,
+        actionsUrl: "https://github.com/modii1/rwqan/actions/workflows/deploy-live.yml",
+      } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/releases`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({
+        environment: "LIVE",
+        approve: true,
+        source: "OLD",
+        expectedSha: sha,
+      }),
+    });
+    assert.equal(res.status, 202);
+    const body = await res.json();
+    assert.equal(body.design, "OLD");
+    assert.equal(body.branch, "main");
+    assert.equal(body.commit, sha);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].source, "OLD");
+    assert.equal(calls[0].expectedSha, sha);
+  });
+});
+
+test("LIVE publish with source NEW dispatches once to the NEW branch (design-aware)", async () => {
+  const sha = "2".repeat(40);
+  const calls: Array<Record<string, unknown>> = [];
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  const app = buildApp(liveStore, {
+    productionDeployEnabled: () => true,
+    dispatchLiveDesign: (async (request: Record<string, unknown>) => {
+      calls.push(request);
+      return {
+        kind: "accepted",
+        detail: "ok",
+        branch: "test/unified-gateway-ui-only",
+        commit: request.expectedSha,
+        actionsUrl: "https://github.com/modii1/rwqan/actions/workflows/deploy-live.yml",
+      } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/releases`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({
+        environment: "LIVE",
+        approve: true,
+        source: "NEW",
+        expectedSha: sha,
+      }),
+    });
+    assert.equal(res.status, 202);
+    const body = await res.json();
+    assert.equal(body.design, "NEW");
+    assert.equal(body.branch, "test/unified-gateway-ui-only");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].source, "NEW");
+  });
+});
+
+test("LIVE publish with a source but no full SHA is refused before dispatch", async () => {
+  let dispatched = 0;
+  const liveStore = new InMemoryDeploySystemStore();
+  await liveStore.setEnvironment("LIVE");
+  const app = buildApp(liveStore, {
+    productionDeployEnabled: () => true,
+    dispatchLiveDesign: (async () => {
+      dispatched += 1;
+      return { kind: "accepted" } as never;
+    }) as never,
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/releases`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "LIVE", approve: true, source: "OLD" }),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.code, "DEPLOY_EXPECTED_SHA_REQUIRED");
+    assert.equal(dispatched, 0);
+  });
+});
+
+
+test("TEST sync refuses to run without an explicit design (never falls back to NEW)", async () => {
+  let newCalled = false;
+  let oldCalled = false;
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runTestSync: async () => {
+      newCalled = true;
+      return designSyncResult({ branch: "test/unified-gateway-ui-only" });
+    },
+    runOldDesignSync: async () => {
+      oldCalled = true;
+      return designSyncResult();
+    },
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST" }),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.code, "DEPLOY_SOURCE_REQUIRED");
+    assert.equal(newCalled, false);
+    assert.equal(oldCalled, false);
+  });
+});
+
+test("a no-updates result names the inspected design, branch and SHA", async () => {
+  const tip = "a".repeat(40);
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    runOldDesignSync: async () =>
+      designSyncResult({
+        ok: true,
+        pushed: false,
+        skipped: true,
+        changeCount: 0,
+        commitSha: null,
+        remoteSha: tip,
+        detail: "raw no-change detail",
+      }),
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.skipped, true);
+    assert.match(body.result.detail, /OLD/);
+    assert.match(body.result.detail, /test\/old-design/);
+    assert.match(body.result.detail, /aaaaaaa/);
+    assert.equal(body.design, "OLD");
+    assert.equal(body.branch, "test/old-design");
+  });
+});
+
+
+test("production default refuses the legacy branch sync instead of committing test/old-design", async () => {
+  let called = false;
+  const app = buildApp(new InMemoryDeploySystemStore(), {
+    legacyBranchSync: false,
+    runOldDesignSync: async () => {
+      called = true;
+      return designSyncResult();
+    },
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/admin/deploy/sync/test`, {
+      method: "POST",
+      headers: ADMIN_HEADERS,
+      body: JSON.stringify({ environment: "TEST", source: "OLD" }),
+    });
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.code, "DEPLOY_SNAPSHOT_REQUIRED");
+    assert.equal(called, false);
   });
 });
