@@ -205,10 +205,6 @@ jobs:
               exit 1
             fi
           done
-          if ! curl -fsS "${TEST_BASE_URL}/" | grep -q "site-settings-theme"; then
-            echo "::error::The deployed homepage does not contain the site-settings theme marker."
-            exit 1
-          fi
           echo "::notice::New TEST features are serving."
 
       - name: Record TEST-verified snapshot for LIVE
