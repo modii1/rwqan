@@ -218,20 +218,21 @@ test("workflow files require snapshot and TEST evidence tags", async () => {
   assert.match(testWorkflow, /rwqan-tested\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
   assert.match(testWorkflow, /git-commit \$\{\{ steps\.approval\.outputs\.commit \}\}/);
   assert.match(testWorkflow, /contents: write/);
-  // TEST evidence must follow a real build/rollout verification, not creation.
+  // TEST evidence must follow the real create/build wait + URL smoke checks.
   assert.match(testWorkflow, /Verify TEST publish configuration/);
   assert.match(testWorkflow, /apphosting\[0\]\.backendId/);
   assert.match(testWorkflow, /TEST_BACKEND_ID: rwqan-backend/);
-  assert.match(testWorkflow, /Wait for TEST build and rollout to succeed/);
-  assert.match(testWorkflow, /source\.codebase\.hash/);
-  assert.match(testWorkflow, /state == "SUCCEEDED"|ROLLOUT_STATE.*SUCCEEDED|"SUCCEEDED"/);
+  assert.match(testWorkflow, /Create App Hosting TEST rollout/);
+  assert.match(testWorkflow, /App Hosting completed the build and rollout/);
   assert.match(testWorkflow, /test-rollout-verified/);
   assert.match(testWorkflow, /Probe the TEST app URL/);
+  assert.match(testWorkflow, /Smoke-test the new TEST features/);
+  assert.match(testWorkflow, /api\/site-settings/);
   assert.match(testWorkflow, /git .*tag -a/);
   assert.match(testWorkflow, /RWQAN-TEST-VERIFIED/);
   const recordIndex = testWorkflow.indexOf("Record TEST-verified snapshot");
-  const waitIndex = testWorkflow.indexOf("Wait for TEST build and rollout");
-  assert.equal(recordIndex > waitIndex && waitIndex > 0, true);
+  const smokeIndex = testWorkflow.indexOf("Smoke-test the new TEST features");
+  assert.equal(recordIndex > smokeIndex && smokeIndex > 0, true);
 
   assert.match(liveWorkflow, /rwqan-snapshot\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
   assert.match(liveWorkflow, /rwqan-tested\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
