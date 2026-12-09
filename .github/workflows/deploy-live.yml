@@ -34,6 +34,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: live
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
+    env:
+      # Read-only proof that TEST is actually serving the approved snapshot.
+      TEST_BACKEND_ID: rwqan-backend
+      TEST_BASE_URL: https://rwqan-backend--rwqan-757.europe-west4.hosted.app
 
     steps:
       - name: Check WIF configuration
@@ -91,6 +95,15 @@ jobs:
             echo "::error::TEST evidence ${TESTED_TAG} points to ${TESTED_SHA}, not ${EXPECTED}. Test this exact snapshot on TEST first."
             exit 1
           fi
+          TESTED_TYPE=$(git cat-file -t "refs/tags/${TESTED_TAG}" 2>/dev/null || echo missing)
+          if [ "$TESTED_TYPE" != "tag" ]; then
+            echo "::error::TEST evidence ${TESTED_TAG} is not an annotated verification tag — legacy evidence cannot be promoted to LIVE."
+            exit 1
+          fi
+          if ! git cat-file -p "refs/tags/${TESTED_TAG}" | grep -qx "RWQAN-TEST-VERIFIED: ${EXPECTED}"; then
+            echo "::error::TEST evidence ${TESTED_TAG} has no verification marker for ${EXPECTED}."
+            exit 1
+          fi
 
           COMMIT_MSG=$(git cat-file -p "$EXPECTED")
           if ! echo "$COMMIT_MSG" | grep -qx "RWQAN-Design: ${SOURCE}"; then
@@ -118,6 +131,50 @@ jobs:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
           project_id: rwqan-757
+
+      - name: Verify TEST currently serves the approved snapshot
+        if: steps.auth.outputs.mode == 'wif'
+        run: |
+          set -euo pipefail
+          EXPECTED="${{ inputs.expected_sha }}"
+          LOWER_EXPECTED="$(printf '%s' "${EXPECTED}" | tr '[:upper:]' '[:lower:]')"
+          API="https://firebaseapphosting.googleapis.com/v1beta/projects/rwqan-757/locations/europe-west4/backends/${TEST_BACKEND_ID}"
+          TOKEN="$(gcloud auth print-access-token)"
+          api_get() {
+            curl -fsS -H "Authorization: Bearer ${TOKEN}" "$1"
+          }
+
+          ROLLOUTS="$(api_get "${API}/rollouts?pageSize=20")"
+          ROLLOUT_NAME="$(printf '%s' "${ROLLOUTS}" | jq -r '
+            [.rollouts[]? | select(.state == "SUCCEEDED")]
+            | sort_by(.createTime // "") | reverse | .[0].name // ""')"
+          if [ -z "${ROLLOUT_NAME}" ]; then
+            echo "::error::No successful TEST rollout exists — refusing to promote ${EXPECTED}."
+            exit 1
+          fi
+          BUILD_NAME="$(api_get "https://firebaseapphosting.googleapis.com/v1beta/${ROLLOUT_NAME}" | jq -r '.build // ""')"
+          if [ -z "${BUILD_NAME}" ]; then
+            echo "::error::The latest successful TEST rollout has no build reference."
+            exit 1
+          fi
+          SERVED_HASH="$(api_get "https://firebaseapphosting.googleapis.com/v1beta/${BUILD_NAME}" \
+            | jq -r '.source.codebase.hash // ""' | tr '[:upper:]' '[:lower:]')"
+          if [ "${SERVED_HASH}" != "${LOWER_EXPECTED}" ]; then
+            echo "::error::TEST's latest successful rollout is ${SERVED_HASH:-unknown}, not ${EXPECTED}. Promote only a snapshot TEST is actually serving."
+            exit 1
+          fi
+
+          for attempt in $(seq 1 12); do
+            CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${TEST_BASE_URL}/" || true)"
+            echo "TEST URL probe ${attempt}/12: HTTP ${CODE}"
+            if [ "${CODE}" = "200" ]; then
+              echo "::notice::TEST is serving ${EXPECTED} with HTTP 200."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::TEST URL is not reachable — refusing to promote ${EXPECTED} to LIVE."
+          exit 1
 
       - name: Install Firebase CLI
         run: |

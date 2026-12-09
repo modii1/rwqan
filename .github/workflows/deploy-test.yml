@@ -44,6 +44,13 @@ jobs:
     name: App Hosting TEST rollout
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/old-design' || github.ref == 'refs/heads/test/unified-gateway-ui-only'
+    env:
+      # The ONLY approved TEST destination. Verified against firebase.dev.json
+      # before any rollout, so a misconfigured checkout cannot deploy elsewhere.
+      TEST_PROJECT_ID: rwqan-757
+      TEST_LOCATION: europe-west4
+      TEST_BACKEND_ID: rwqan-backend
+      TEST_BASE_URL: https://rwqan-backend--rwqan-757.europe-west4.hosted.app
 
     steps:
       - name: Check WIF configuration
@@ -111,6 +118,24 @@ jobs:
           ref: ${{ inputs.expected_sha }}
           fetch-depth: 1
 
+      - name: Verify TEST publish configuration
+        run: |
+          set -euo pipefail
+          BACKEND="$(jq -r '.apphosting[0].backendId // ""' firebase.dev.json)"
+          if [ "${BACKEND}" != "${TEST_BACKEND_ID}" ]; then
+            echo "::error::firebase.dev.json targets '${BACKEND}', expected TEST backend '${TEST_BACKEND_ID}'."
+            exit 1
+          fi
+          if [ "${TEST_PROJECT_ID}" != "rwqan-757" ]; then
+            echo "::error::Unexpected TEST project '${TEST_PROJECT_ID}'."
+            exit 1
+          fi
+          if [ "${TEST_BACKEND_ID}" = "rwqan" ]; then
+            echo "::error::Refusing to deploy TEST to the production backend 'rwqan'."
+            exit 1
+          fi
+          echo "::notice::TEST target verified: ${TEST_PROJECT_ID}/${TEST_BACKEND_ID} (${TEST_LOCATION})."
+
       - name: Authenticate to Google Cloud (Workload Identity Federation)
         if: steps.auth.outputs.mode == 'wif'
         uses: google-github-actions/auth@v3
@@ -144,25 +169,154 @@ jobs:
       - name: Create App Hosting TEST rollout
         if: steps.auth.outputs.mode == 'wif'
         run: |
-          firebase -P rwqan-757 -c firebase.dev.json apphosting:rollouts:create rwqan-backend \
+          firebase -P "${TEST_PROJECT_ID}" -c firebase.dev.json apphosting:rollouts:create "${TEST_BACKEND_ID}" \
             --git-commit ${{ steps.approval.outputs.commit }} \
             --force
+
+      - name: Wait for TEST build and rollout to succeed
+        if: steps.auth.outputs.mode == 'wif'
+        run: |
+          set -euo pipefail
+          EXPECTED="${{ steps.approval.outputs.commit }}"
+          API="https://firebaseapphosting.googleapis.com/v1beta/projects/${TEST_PROJECT_ID}/locations/${TEST_LOCATION}/backends/${TEST_BACKEND_ID}"
+          TOKEN="$(gcloud auth print-access-token)"
+          LOWER_EXPECTED="$(printf '%s' "${EXPECTED}" | tr '[:upper:]' '[:lower:]')"
+
+          api_get() {
+            curl -fsS -H "Authorization: Bearer ${TOKEN}" "$1"
+          }
+
+          find_rollout() {
+            local rollouts candidates r_name r_state b_name b_json b_hash
+            rollouts="$(api_get "${API}/rollouts?pageSize=20" || echo '{}')"
+            candidates="$(printf '%s' "${rollouts}" | jq -r '
+              [.rollouts[]?] | sort_by(.createTime // "") | reverse | .[0:10][]
+              | [.name, (.state // ""), (.build // "")] | @tsv')"
+            while IFS=$'\t' read -r r_name r_state b_name; do
+              [ -z "${r_name:-}" ] && continue
+              [ -z "${b_name:-}" ] && continue
+              b_json="$(api_get "https://firebaseapphosting.googleapis.com/v1beta/${b_name}" || echo '{}')"
+              b_hash="$(printf '%s' "${b_json}" | jq -r '.source.codebase.hash // ""' | tr '[:upper:]' '[:lower:]')"
+              if [ "${b_hash}" = "${LOWER_EXPECTED}" ]; then
+                printf '%s' "${r_name}" > "${RUNNER_TEMP}/rwqan-test-rollout"
+                printf '%s' "${b_name}" > "${RUNNER_TEMP}/rwqan-test-build"
+                echo "Found rollout ${r_name} (current state: ${r_state})."
+                return 0
+              fi
+            done <<< "${candidates}"
+            return 1
+          }
+
+          FOUND=0
+          for attempt in $(seq 1 40); do
+            if find_rollout; then FOUND=1; break; fi
+            echo "Waiting for the TEST rollout of ${EXPECTED:0:7} (${attempt}/40)..."
+            sleep 15
+          done
+          if [ "${FOUND}" != "1" ]; then
+            echo "::error::No TEST rollout was found for build source ${EXPECTED}."
+            exit 1
+          fi
+
+          ROLLOUT_NAME="$(cat "${RUNNER_TEMP}/rwqan-test-rollout")"
+          BUILD_NAME="$(cat "${RUNNER_TEMP}/rwqan-test-build")"
+
+          for attempt in $(seq 1 80); do
+            BUILD_STATE="$(api_get "https://firebaseapphosting.googleapis.com/v1beta/${BUILD_NAME}" | jq -r '.state // ""')"
+            ROLLOUT_STATE="$(api_get "https://firebaseapphosting.googleapis.com/v1beta/${ROLLOUT_NAME}" | jq -r '.state // ""')"
+            echo "TEST build=${BUILD_STATE} rollout=${ROLLOUT_STATE} (${attempt}/80)"
+            case "${BUILD_STATE}" in
+              FAILED|EXPIRED|SKIPPED)
+                echo "::error::TEST build ended in ${BUILD_STATE}."
+                exit 1
+                ;;
+            esac
+            case "${ROLLOUT_STATE}" in
+              FAILED|CANCELLED|SKIPPED)
+                echo "::error::TEST rollout ended in ${ROLLOUT_STATE}."
+                exit 1
+                ;;
+            esac
+            if [ "${BUILD_STATE}" = "READY" ] && [ "${ROLLOUT_STATE}" = "SUCCEEDED" ]; then
+              SERVED_HASH="$(api_get "https://firebaseapphosting.googleapis.com/v1beta/${BUILD_NAME}" \
+                | jq -r '.source.codebase.hash // ""' | tr '[:upper:]' '[:lower:]')"
+              if [ "${SERVED_HASH}" != "${LOWER_EXPECTED}" ]; then
+                echo "::error::TEST build source ${SERVED_HASH} does not match ${EXPECTED}."
+                exit 1
+              fi
+              echo "::notice::TEST rollout SUCCEEDED with build source ${EXPECTED}."
+              touch .test-rollout-verified
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Timed out waiting for the TEST build/rollout to finish."
+          exit 1
+
+      - name: Probe the TEST app URL
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${TEST_BASE_URL}/" || true)"
+            echo "TEST URL probe ${attempt}/30: HTTP ${CODE}"
+            if [ "${CODE}" = "200" ]; then
+              echo "::notice::TEST URL is serving HTTP 200."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::TEST URL did not return HTTP 200 after the rollout."
+          exit 1
 
       - name: Record TEST-verified snapshot for LIVE
         run: |
           set -euo pipefail
+          if [ ! -f .test-rollout-verified ]; then
+            echo "::error::Refusing to record TEST evidence: no verified rollout for this snapshot."
+            exit 1
+          fi
+          if [ ! -f "${RUNNER_TEMP}/rwqan-test-rollout" ] || [ ! -f "${RUNNER_TEMP}/rwqan-test-build" ]; then
+            echo "::error::Missing verified rollout identity — refusing to record TEST evidence."
+            exit 1
+          fi
           SOURCE="${{ inputs.source }}"
           EXPECTED="${{ inputs.expected_sha }}"
           TESTED_TAG="rwqan-tested/${SOURCE}/${EXPECTED}"
-          EXISTING=$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}" | awk '{print $1}' | head -n 1)
-          if [ -n "$EXISTING" ]; then
-            if [ "$EXISTING" != "$EXPECTED" ]; then
+          MARKER="RWQAN-TEST-VERIFIED: ${EXPECTED}"
+          ROLLOUT_NAME="$(cat "${RUNNER_TEMP}/rwqan-test-rollout")"
+          BUILD_NAME="$(cat "${RUNNER_TEMP}/rwqan-test-build")"
+
+          REMOTE_REFS="$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}" || true)"
+          EXISTING="$(printf '%s\n' "${REMOTE_REFS}" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t "^{}" {print $1; exit}')"
+          if [ -z "${EXISTING}" ]; then
+            EXISTING="$(printf '%s\n' "${REMOTE_REFS}" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t {print $1; exit}')"
+          fi
+          if [ -n "${EXISTING}" ]; then
+            if [ "${EXISTING}" != "${EXPECTED}" ]; then
               echo "::error::Existing ${TESTED_TAG} points to ${EXISTING}, not ${EXPECTED}."
               exit 1
             fi
-            echo "=== TEST evidence already recorded for ${EXPECTED} ==="
+            git fetch --no-tags origin "+refs/tags/${TESTED_TAG}:refs/tags/${TESTED_TAG}" >/dev/null 2>&1 || true
+            EXISTING_TYPE="$(git cat-file -t "refs/tags/${TESTED_TAG}" 2>/dev/null || echo missing)"
+            if [ "${EXISTING_TYPE}" = "tag" ] && git cat-file -p "refs/tags/${TESTED_TAG}" | grep -qx "${MARKER}"; then
+              echo "=== TEST evidence already recorded with verification for ${EXPECTED} ==="
+              exit 0
+            fi
+            # Never delete or rewrite historical tags. A legacy lightweight tag
+            # stays in place but is NOT accepted as LIVE evidence (see deploy-live).
+            echo "::warning::Existing ${TESTED_TAG} is a legacy unverified tag; it is left untouched and will not be accepted for LIVE."
             exit 0
           fi
-          git tag "$TESTED_TAG" "$EXPECTED"
+
+          git -c user.name="RWQAN TEST" -c user.email="test@rwqan.local" tag -a "${TESTED_TAG}" "${EXPECTED}" \
+            -m "${MARKER}" \
+            -m "rollout: ${ROLLOUT_NAME}" \
+            -m "build: ${BUILD_NAME}" \
+            -m "test_url: ${TEST_BASE_URL}"
           git push origin "refs/tags/${TESTED_TAG}"
+          PUSHED="$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t "^{}" {print $1; exit}')"
+          if [ "${PUSHED}" != "${EXPECTED}" ]; then
+            echo "::error::The pushed TEST evidence tag does not peel to ${EXPECTED}."
+            exit 1
+          fi
           echo "=== Recorded TEST evidence: ${TESTED_TAG} ==="

@@ -16,6 +16,11 @@ export type TestPublishSource = "OLD" | "NEW";
  * only — never `main`.
  */
 export const TEST_PUBLISH_OLD_DESIGN_BRANCH = "test/old-design" as const;
+/**
+ * LEGACY/LIVE branch. Kept for the legacy publish path and the LIVE workflow
+ * ref only; it is NOT the OLD snapshot source anymore. OLD snapshots are built
+ * from `TEST_PUBLISH_OLD_DESIGN_BRANCH` (see DeploySnapshotService).
+ */
 export const TEST_PUBLISH_OLD_BRANCH = "main" as const;
 export const TEST_PUBLISH_NEW_BRANCH = "test/unified-gateway-ui-only" as const;
 

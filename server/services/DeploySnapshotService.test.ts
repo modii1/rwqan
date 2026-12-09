@@ -25,7 +25,9 @@ function git(cwd: string, args: string[]): string {
 
 function initRepo(): string {
   const root = mkdtempSync(path.join(tmpdir(), "rwqan-snapshot-test-"));
-  git(root, ["init", "-b", "main"]);
+  // The OLD design's canonical worktree branch is test/old-design (main belongs
+  // to LIVE and must never be snapshotted as OLD).
+  git(root, ["init", "-b", "test/old-design"]);
   git(root, ["config", "user.email", "snapshot-test@rwqan.local"]);
   git(root, ["config", "user.name", "Snapshot Test"]);
   mkdirSync(path.join(root, "src"), { recursive: true });
@@ -163,15 +165,19 @@ test("a stale or pinned SHA can never be substituted for the current LOCAL snaps
 test("OLD and NEW use separate worktrees and separate snapshot namespaces", async () => {
   const root = initRepo();
   const newPath = path.join(path.dirname(root), `${path.basename(root)}-new`);
+  const mainPath = path.join(path.dirname(root), `${path.basename(root)}-live`);
   try {
-    git(root, ["worktree", "add", "-b", "test/unified-gateway-ui-only", newPath, "main"]);
+    git(root, ["worktree", "add", "-b", "test/unified-gateway-ui-only", newPath, "test/old-design"]);
+    git(root, ["worktree", "add", "-b", "main", mainPath, "test/old-design"]);
     writeFileSync(path.join(root, "src", "old-only.ts"), "export const oldOnly = true;\n");
     writeFileSync(path.join(newPath, "src", "new-only.ts"), "export const newOnly = true;\n");
+    writeFileSync(path.join(mainPath, "src", "live-only.ts"), "export const liveOnly = true;\n");
     const remote = fakeRemote(root);
 
     const oldWs = await resolveDesignWorkspace(root, "OLD", remote.deps);
     const newWs = await resolveDesignWorkspace(root, "NEW", remote.deps);
     assert.equal(path.resolve(oldWs.path), path.resolve(root));
+    assert.equal(oldWs.branch, "test/old-design");
     assert.equal(path.resolve(newWs.path), path.resolve(newPath));
 
     const oldPreview = await buildSnapshotPreview({
@@ -186,12 +192,39 @@ test("OLD and NEW use separate worktrees and separate snapshot namespaces", asyn
     });
     assert.match(oldPreview.snapshotTag ?? "", /^rwqan-snapshot\/OLD\//);
     assert.match(newPreview.snapshotTag ?? "", /^rwqan-snapshot\/NEW\//);
+    assert.equal(oldPreview.branch, "test/old-design");
     assert.equal(oldPreview.includedFiles.includes("src/old-only.ts"), true);
     assert.equal(oldPreview.includedFiles.includes("src/new-only.ts"), false);
+    // The LIVE/main worktree must never leak into an OLD snapshot.
+    assert.equal(oldPreview.includedFiles.includes("src/live-only.ts"), false);
     assert.equal(newPreview.includedFiles.includes("src/new-only.ts"), true);
     assert.equal(newPreview.includedFiles.includes("src/old-only.ts"), false);
   } finally {
     rmSync(newPath, { recursive: true, force: true });
+    rmSync(mainPath, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a worktree checked out on another branch is refused instead of snapshotted", async () => {
+  const root = initRepo();
+  const mainPath = path.join(path.dirname(root), `${path.basename(root)}-live`);
+  try {
+    git(root, ["worktree", "add", "-b", "main", mainPath, "test/old-design"]);
+    writeFileSync(path.join(mainPath, "src", "live-only.ts"), "export const liveOnly = true;\n");
+    const remote = fakeRemote(root);
+
+    const preview = await buildSnapshotPreview({
+      repoRoot: root,
+      design: "OLD",
+      workspacePath: mainPath,
+      dependencies: remote.deps,
+    });
+    assert.equal(preview.available, false);
+    assert.match(preview.reason ?? "", /test\/old-design/);
+    assert.equal(preview.includedFiles.length, 0);
+  } finally {
+    rmSync(mainPath, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -254,6 +287,41 @@ test("LIVE refuses a snapshot SHA that did not succeed on TEST", async () => {
     });
     assert.equal(liveGate.ok, false);
     assert.match(liveGate.reason ?? "", /TEST/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an annotated TEST evidence tag is peeled to its commit before LIVE gating", async () => {
+  const root = initRepo();
+  try {
+    const sha = "a".repeat(40);
+    const tagObject = "b".repeat(40);
+    const deps: Partial<DeploySnapshotDependencies> = {
+      lsRemote: async (args) => {
+        const ref = args[args.length - 1] ?? "";
+        if (ref.endsWith(`rwqan-tested/OLD/${sha}`)) {
+          return [
+            `${tagObject}\trefs/tags/rwqan-tested/OLD/${sha}`,
+            `${sha}\trefs/tags/rwqan-tested/OLD/${sha}^{}`,
+          ].join("\n");
+        }
+        if (ref.endsWith(`rwqan-snapshot/OLD/${sha}`)) {
+          return `${sha}\trefs/tags/rwqan-snapshot/OLD/${sha}`;
+        }
+        return "";
+      },
+    };
+    const gate = await verifySnapshotForDeploy({
+      repoRoot: root,
+      design: "OLD",
+      sha,
+      requireTested: true,
+      dependencies: deps,
+    });
+    assert.equal(gate.ok, true);
+    assert.equal(gate.snapshotSaved, true);
+    assert.equal(gate.tested, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

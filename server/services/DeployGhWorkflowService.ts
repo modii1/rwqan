@@ -403,14 +403,41 @@ async function readTagTargetViaApi(
       object?: { type?: unknown; sha?: unknown };
     };
     const objectType = typeof body?.object?.type === "string" ? body.object.type : "";
-    const sha =
+    const objectSha =
       typeof body?.object?.sha === "string"
         ? body.object.sha.trim().toLowerCase()
         : "";
-    if (objectType !== "commit" || !/^[0-9a-f]{40}$/.test(sha)) {
-      return { sha: null, status: null };
+    // Lightweight tag → the ref points straight at the commit. Annotated tag →
+    // the ref points at a tag object; follow it once to the commit.
+    if (objectType === "commit" && /^[0-9a-f]{40}$/.test(objectSha)) {
+      return { sha: objectSha, status: 200 };
     }
-    return { sha, status: 200 };
+    if (objectType === "tag" && /^[0-9a-f]{40}$/.test(objectSha)) {
+      const tagResponse = await fetchImpl(
+        `${GH_API_BASE}/repos/${repository}/git/tags/${objectSha}`,
+        {
+          method: "GET",
+          headers: githubHeaders(token),
+          signal: AbortSignal.timeout(API_READ_TIMEOUT_MS),
+        },
+      );
+      if (tagResponse.status !== 200) {
+        return { sha: null, status: tagResponse.status };
+      }
+      const tagBody = (await tagResponse.json()) as {
+        object?: { type?: unknown; sha?: unknown };
+      };
+      const targetType =
+        typeof tagBody?.object?.type === "string" ? tagBody.object.type : "";
+      const targetSha =
+        typeof tagBody?.object?.sha === "string"
+          ? tagBody.object.sha.trim().toLowerCase()
+          : "";
+      if (targetType === "commit" && /^[0-9a-f]{40}$/.test(targetSha)) {
+        return { sha: targetSha, status: 200 };
+      }
+    }
+    return { sha: null, status: null };
   } catch {
     return { sha: null, status: null };
   }

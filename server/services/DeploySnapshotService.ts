@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import {
   snapshotTagFor,
   testedTagFor,
-  testPublishBranch,
+  testDesignBranch,
   type TestPublishSource,
 } from "../config/testPublishSources";
 import { runCheckCommand } from "./DeployAutoSyncService";
@@ -238,6 +238,44 @@ function emptyPreview(
   };
 }
 
+/**
+ * Reads the branch a worktree is actually checked out on. Used as a fail-closed
+ * guard so a snapshot can never be built from a different design's worktree.
+ */
+async function readWorktreeBranch(
+  workspacePath: string,
+  deps: DeploySnapshotDependencies,
+): Promise<string> {
+  return (
+    await deps.run(["rev-parse", "--abbrev-ref", "HEAD"], workspacePath)
+  ).trim();
+}
+
+/**
+ * Refuses unless `workspacePath` is checked out on the design's own branch.
+ * OLD → test/old-design, NEW → test/unified-gateway-ui-only.
+ */
+async function assertDesignWorkspaceBranch(
+  workspacePath: string,
+  design: SnapshotDesign,
+  deps: DeploySnapshotDependencies,
+): Promise<string> {
+  const expected = testDesignBranch(design);
+  let actual = "";
+  try {
+    actual = await readWorktreeBranch(workspacePath, deps);
+  } catch {
+    actual = "";
+  }
+  if (actual !== expected) {
+    throw new Error(
+      `شجرة العمل "${workspacePath}" على الفرع "${actual || "غير معروف"}" ` +
+        `وليست على "${expected}" المطلوب للتصميم ${design} — رُفض Snapshot.`,
+    );
+  }
+  return expected;
+}
+
 /** Resolve the worktree that belongs to a design, never mixing OLD and NEW. */
 export async function resolveDesignWorkspace(
   repoRoot: string,
@@ -245,22 +283,28 @@ export async function resolveDesignWorkspace(
   dependencies?: Partial<DeploySnapshotDependencies>,
 ): Promise<{ path: string; branch: string }> {
   const deps = withDependencies(dependencies);
-  const branch = testPublishBranch(design);
+  const branch = testDesignBranch(design);
   const output = await deps.run(
     ["worktree", "list", "--porcelain"],
     path.resolve(repoRoot),
   );
   const entries = parseWorktreeList(output);
-  const match = entries.find(
-    (entry) => entry.branch === `refs/heads/${branch}`,
-  );
-  if (!match) {
+  const expectedRef = `refs/heads/${branch}`;
+  const matches = entries.filter((entry) => entry.branch === expectedRef);
+  if (matches.length === 0) {
     throw new Error(
       `تعذّر العثور على Worktree مستقل على الفرع ${branch} للتصميم ${design}. ` +
         "لن يُستخدم worktree تصميم آخر بدلًا منه.",
     );
   }
-  return { path: path.resolve(match.path), branch };
+  // Prefer the worktree the server is running from when it already matches, so
+  // the panel never silently snapshots a sibling checkout on the same branch.
+  const current = path.resolve(repoRoot);
+  const chosen =
+    matches.find((entry) => path.resolve(entry.path) === current) ?? matches[0];
+  const resolved = path.resolve(chosen.path);
+  await assertDesignWorkspaceBranch(resolved, design, deps);
+  return { path: resolved, branch };
 }
 
 async function readRemoteTag(
@@ -273,13 +317,17 @@ async function readRemoteTag(
       ["ls-remote", "--tags", "origin", `refs/tags/${tag}`],
       cwd,
     );
-    const line = raw
+    const lines = raw
       .split(/\r?\n/)
       .map((entry) => entry.trim())
-      .filter(Boolean)
-      .find((entry) => entry.endsWith(`refs/tags/${tag}`));
-    if (!line) return { ok: true, sha: null };
-    const sha = line.split(/\s+/)[0]?.toLowerCase() ?? "";
+      .filter(Boolean);
+    // An annotated tag is advertised twice: the tag object and its peeled
+    // commit (`refs/tags/<tag>^{}`). The peeled commit is the deployable SHA.
+    const chosen =
+      lines.find((entry) => entry.endsWith(`refs/tags/${tag}^{}`)) ??
+      lines.find((entry) => entry.endsWith(`refs/tags/${tag}`));
+    if (!chosen) return { ok: true, sha: null };
+    const sha = chosen.split(/\s+/)[0]?.toLowerCase() ?? "";
     return /^[0-9a-f]{40}$/.test(sha)
       ? { ok: true, sha }
       : { ok: false, sha: null };
@@ -377,7 +425,7 @@ export async function buildSnapshotPreview(input: {
   dependencies?: Partial<DeploySnapshotDependencies>;
 }): Promise<DeploySnapshotPreview> {
   const deps = withDependencies(input.dependencies);
-  const branch = testPublishBranch(input.design);
+  const branch = testDesignBranch(input.design);
   let workspacePath = input.workspacePath
     ? path.resolve(input.workspacePath)
     : "";
@@ -386,6 +434,10 @@ export async function buildSnapshotPreview(input: {
       workspacePath = (
         await resolveDesignWorkspace(input.repoRoot, input.design, deps)
       ).path;
+    } else {
+      // An explicitly supplied worktree is validated too: a snapshot must never
+      // be built from a checkout on another branch/design.
+      await assertDesignWorkspaceBranch(workspacePath, input.design, deps);
     }
   } catch (error) {
     return emptyPreview(

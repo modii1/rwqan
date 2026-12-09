@@ -17,6 +17,7 @@ interface FakeRemote {
   testedTags: Map<string, string>;
   dispatched: Array<{ url: string; body: Record<string, unknown> }>;
   running?: boolean;
+  annotatedTested?: boolean;
 }
 
 function remote(): FakeRemote {
@@ -25,6 +26,7 @@ function remote(): FakeRemote {
     testedTags: new Map(),
     dispatched: [],
     running: false,
+    annotatedTested: false,
   };
 }
 
@@ -32,6 +34,12 @@ function fakeFetch(state: FakeRemote): typeof fetch {
   return (async (url: string | URL, init?: RequestInit) => {
     const u = String(url);
     const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "GET" && u.includes("/git/tags/")) {
+      return {
+        status: 200,
+        json: async () => ({ object: { type: "commit", sha: COMMIT } }),
+      } as Response;
+    }
     if (method === "GET" && u.includes("/git/ref/tags/")) {
       const encoded = u.split("/git/ref/tags/")[1] ?? "";
       const tag = decodeURIComponent(encoded);
@@ -41,6 +49,12 @@ function fakeFetch(state: FakeRemote): typeof fetch {
       const sha = map.get(tag);
       if (!sha) {
         return { status: 404, json: async () => ({}) } as Response;
+      }
+      if (tag.startsWith("rwqan-tested/") && state.annotatedTested) {
+        return {
+          status: 200,
+          json: async () => ({ object: { type: "tag", sha: "e".repeat(40) } }),
+        } as Response;
       }
       return {
         status: 200,
@@ -173,6 +187,21 @@ test("a running TEST workflow blocks a second dispatch without sending POST", as
   assert.equal(state.dispatched.length, 0);
 });
 
+test("an annotated TEST evidence tag is dereferenced to its commit", async () => {
+  resetDeployWorkflowStatusCache();
+  const state = remote();
+  state.snapshotTags.set(snapshotTagFor("OLD", COMMIT), COMMIT);
+  state.testedTags.set(testedTagFor("OLD", COMMIT), COMMIT);
+  state.annotatedTested = true;
+  const result = await dispatchSnapshotDeployWorkflow(
+    { environment: "LIVE", source: "OLD", expectedSha: COMMIT, cwd: "/repo" },
+    { [DEPLOY_GH_TOKEN_ENV_KEY]: TOKEN },
+    fakeFetch(state),
+  );
+  assert.equal(result.kind, "accepted");
+  assert.equal(state.dispatched.length, 1);
+});
+
 test("workflow files require snapshot and TEST evidence tags", async () => {
   const fs = await import("node:fs/promises");
   const path = await import("node:path");
@@ -189,8 +218,30 @@ test("workflow files require snapshot and TEST evidence tags", async () => {
   assert.match(testWorkflow, /rwqan-tested\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
   assert.match(testWorkflow, /git-commit \$\{\{ steps\.approval\.outputs\.commit \}\}/);
   assert.match(testWorkflow, /contents: write/);
+  // TEST evidence must follow a real build/rollout verification, not creation.
+  assert.match(testWorkflow, /Verify TEST publish configuration/);
+  assert.match(testWorkflow, /apphosting\[0\]\.backendId/);
+  assert.match(testWorkflow, /TEST_BACKEND_ID: rwqan-backend/);
+  assert.match(testWorkflow, /Wait for TEST build and rollout to succeed/);
+  assert.match(testWorkflow, /source\.codebase\.hash/);
+  assert.match(testWorkflow, /state == "SUCCEEDED"|ROLLOUT_STATE.*SUCCEEDED|"SUCCEEDED"/);
+  assert.match(testWorkflow, /test-rollout-verified/);
+  assert.match(testWorkflow, /Probe the TEST app URL/);
+  assert.match(testWorkflow, /git .*tag -a/);
+  assert.match(testWorkflow, /RWQAN-TEST-VERIFIED/);
+  const recordIndex = testWorkflow.indexOf("Record TEST-verified snapshot");
+  const waitIndex = testWorkflow.indexOf("Wait for TEST build and rollout");
+  assert.equal(recordIndex > waitIndex && waitIndex > 0, true);
+
   assert.match(liveWorkflow, /rwqan-snapshot\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
   assert.match(liveWorkflow, /rwqan-tested\/\$\{SOURCE\}\/\$\{EXPECTED\}/);
   assert.match(liveWorkflow, /git-commit \$\{\{ steps\.approval\.outputs\.commit \}\}/);
   assert.match(liveWorkflow, /environment: live/);
+  // LIVE must refuse unless TEST is actually serving the approved SHA and the
+  // evidence tag is an annotated, marker-bearing verification tag.
+  assert.match(liveWorkflow, /Verify TEST currently serves the approved snapshot/);
+  assert.match(liveWorkflow, /source\.codebase\.hash/);
+  assert.match(liveWorkflow, /TEST_BACKEND_ID: rwqan-backend/);
+  assert.match(liveWorkflow, /cat-file -t/);
+  assert.match(liveWorkflow, /RWQAN-TEST-VERIFIED/);
 });
