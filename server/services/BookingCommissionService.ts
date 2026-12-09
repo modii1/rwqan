@@ -43,6 +43,7 @@ import {
   BookingWorkflowError,
   type InitialBookingWorkflow,
 } from "./BookingCommissionStore";
+import { commissionPolicyService } from "./CommissionPolicyService";
 import {
   createCustomerBookingShortCode,
   getBookingShortLinkService,
@@ -658,6 +659,18 @@ export class BookingCommissionService {
       submissionAt,
       commissionEnabled,
     );
+    // Additive audit only: never changes the legacy commission amount/timing.
+    try {
+      await commissionPolicyService.captureBookingPolicySnapshot(
+        booking.id,
+        submissionAt.toISOString(),
+      );
+    } catch (error) {
+      console.error(
+        "Commission policy snapshot capture failed; booking remains confirmed:",
+        error,
+      );
+    }
     if (
       booking.enforcementLastError === "owner_identity_changed" &&
       booking.confirmedAt === submissionAt.toISOString()

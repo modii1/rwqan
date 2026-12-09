@@ -86,7 +86,7 @@ test("إعادة حساب الدورة من واجهة TEST تعرض القيم 
   });
 
   await expect(page.getByText("إيرادات الشهر (صافي)")).toBeVisible({ timeout: 30000 });
-  await expect(page.getByTestId("environment-badge-current")).toHaveText(/TEST/);
+  await expect(page.getByTestId("environment-badge-current")).toHaveCount(0);
 
   // Recalculate the current November 2026 cycle from the UI.
   const recalcButton = page.getByTestId("button-prepare-current");

@@ -1,5 +1,6 @@
 import { firebaseService } from "../firebaseService";
 import type { Package, Payment, Property, Subscription } from "../../shared/schema";
+import { isPropertyCompletionGraceElapsed } from "../../shared/paymentCompletionPolicy";
 import {
   calculateExtensionEndDate,
   calculateRemainingDays,
@@ -125,6 +126,32 @@ export function requiresInitialPropertyApproval(
   const wasApproved =
     verificationStatus === "approved" || verificationStatus === "verified";
   return !hasPriorSubscription(subscription) && !wasApproved;
+}
+
+/**
+ * The only approved payment-completeness exception:
+ * a NEW property (per the existing `requiresInitialPropertyApproval` rule)
+ * whose valid `property.createdAt` is at least ten days old. Old/approved
+ * properties, admin-rejected properties, and properties without a valid
+ * createdAt are intentionally excluded. Complete new properties still keep
+ * their existing queue path; this helper only decides whether the main
+ * completeness preflight may be skipped.
+ */
+export function shouldApplyNewPropertyCompletionGrace(
+  property?:
+    | (Pick<Property, "verificationStatus"> & { createdAt?: string | null })
+    | null,
+  subscription?: Subscription | null,
+  now: Date = new Date(),
+): boolean {
+  const verificationStatus = String(
+    property?.verificationStatus || "",
+  ).trim();
+  if (verificationStatus === "rejected") return false;
+  return (
+    requiresInitialPropertyApproval(property, subscription) &&
+    isPropertyCompletionGraceElapsed(property, now)
+  );
 }
 
 export function isLegacyPaymentFulfillment(
@@ -665,12 +692,20 @@ export async function queueVerifiedNewPropertyForAdminApproval(params: {
   notes?: string;
   propertyPlan?: PaymentPropertyPlan;
   allowedPaymentStatuses?: string[];
+  /**
+   * Used only by the approved 10-day new-property grace path. The payment is
+   * still queued for property approval, but the financial subscription must be
+   * active immediately so the paid period does not wait for (or lose time to)
+   * property approval.
+   */
+  activateSubscriptionImmediately?: boolean;
 }): Promise<{
   startDate: string;
   endDate: string;
   linkedProperties: string[];
   unlinkedProperties: string[];
   subscriptionType: string;
+  subscriptionActivated?: boolean;
   alreadyFulfilled?: boolean;
   alreadyQueued?: boolean;
 }> {
@@ -773,10 +808,41 @@ export async function queueVerifiedNewPropertyForAdminApproval(params: {
 
     await firebaseService.updateProperty(mainPropertyNumber, {
       verificationStatus: "pending",
-      smartVerificationPassed: true,
-      smartVerificationPassedAt: new Date().toISOString(),
+      ...(params.activateSubscriptionImmediately
+        ? {
+            smartVerificationPassed: false,
+            smartVerificationPassedAt: null,
+          }
+        : {
+            smartVerificationPassed: true,
+            smartVerificationPassedAt: new Date().toISOString(),
+          }),
       pendingPaidSubscription: true,
     } as any);
+
+    if (params.activateSubscriptionImmediately) {
+      // Reuse the existing subscription writer. The property remains pending;
+      // no approved/publication write is performed here. Linked properties are
+      // intentionally not approved here; the existing admin approval path
+      // completes their linked sync after completeness.
+      await firebaseService.addSubscriptionToSheet(
+        mainPropertyNumber,
+        {
+          packageId: pkg.id,
+          price: pricePerProperty,
+          subscriptionType,
+          packageType: subscriptionType,
+          startDate,
+          endDate,
+          paymentId: payment.id,
+          linkedProperties:
+            limited.kept.length > 0 ? limited.kept : undefined,
+          propertyCount: totalProperties,
+        },
+        params.property,
+        payment.receiptUrl ?? "",
+      );
+    }
 
     for (const unlinkedPropertyNumber of limited.unlinked) {
       const unlinkedSubscription = await firebaseService.getSubscriptionByPropertyNumber(unlinkedPropertyNumber);
@@ -820,5 +886,6 @@ export async function queueVerifiedNewPropertyForAdminApproval(params: {
     linkedProperties: limited.kept,
     unlinkedProperties: limited.unlinked,
     subscriptionType,
+    subscriptionActivated: params.activateSubscriptionImmediately === true,
   };
 }
