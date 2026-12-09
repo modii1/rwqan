@@ -46,6 +46,7 @@ import {
   ListChecks,
   Rocket,
   Star,
+  ShieldCheck,
 } from "lucide-react";
 
 import { Card } from "@/components/ui/card";
@@ -61,7 +62,7 @@ import AdminAnalytics from "./admin-analytics";
 import AdminBackup from "./admin-backup";
 import AdminCodeBackup from "./admin-code-backup";
 import VerificationLogsPage from "./sections/verification-logs";
-import SettingsSection from "./sections/settings";
+import PlatformSettingsSection from "./sections/platform-settings";
 import PartnerProfitsSection from "./sections/partner-profits";
 import FeeConfigsSection from "./sections/fee-configs";
 import AdminAddonsSection from "./sections/addons";
@@ -77,6 +78,9 @@ import CustomersSection from "./sections/customers";
 import DeploySection from "./sections/deploy";
 import AdminOperationsInbox from "./sections/operations-inbox";
 import PropertyReviewsSection from "./sections/property-reviews";
+import OwnerFollowupsSection from "./sections/owner-followups";
+import CommissionPolicySection from "./sections/commission-policy";
+import TermsSection from "./sections/terms";
 import { formatDateGMT3, formatFullDate } from "@/lib/dateUtils";
 
 
@@ -88,12 +92,14 @@ export type AdminSection =
   | "subscriptions"
   | "suspended-subscriptions"
   | "packages"
+  | "commission-policy"
   | "discounts"
   | "addons"
   | "requests"
   | "contact-analytics"
   | "booking-commissions"
   | "customers"
+  | "owner-followups"
   | "property-reviews"
   | "payments"
   | "analytics"
@@ -108,6 +114,7 @@ export type AdminSection =
   | "bank-accounts"
   | "feature-flags"
   | "blog"
+  | "terms"
   | "occasions"
   | "deploy";
 
@@ -190,13 +197,15 @@ export default function AdminDashboard({ initialSection }: { initialSection?: Ad
       </div>
 
       {/* Sidebar */}
-      <aside className="admin-sidebar-scroll w-full md:w-56 bg-card border-b md:border-b-0 md:border-l px-2 md:px-4 py-3 md:py-6 flex md:flex-col gap-1 md:gap-2 overflow-x-auto md:overflow-y-auto md:overflow-x-hidden md:sticky md:top-0 md:h-screen md:border-l">
-        <div className="hidden md:flex items-center justify-between mb-3 px-2">
+      <aside className="admin-sidebar-scroll w-full md:w-72 bg-card border-b md:border-b-0 md:border-l px-2 md:px-3 py-3 md:py-4 flex md:flex-col gap-1.5 md:gap-1 overflow-x-auto md:overflow-y-auto md:overflow-x-hidden md:sticky md:top-0 md:h-screen md:border-l">
+        <div className="hidden md:flex items-center justify-between px-2 pb-3 mb-1 border-b border-border/50">
           <div className="flex items-center gap-2">
-            <LayoutDashboard className="w-5 h-5 text-primary" />
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10">
+              <LayoutDashboard className="w-4 h-4 text-primary" />
+            </span>
             <div>
-              <h2 className="text-sm font-bold text-primary">لوحة التحكم</h2>
-              <p className="text-[11px] text-muted-foreground">إدارة الموارد</p>
+              <h2 className="text-base font-bold text-foreground">لوحة التحكم</h2>
+              <p className="text-xs text-muted-foreground">إدارة الموارد</p>
             </div>
           </div>
           {/* أيقونة التنبيهات في السايدبار */}
@@ -214,215 +223,281 @@ export default function AdminDashboard({ initialSection }: { initialSection?: Ad
           </button>
         </div>
 
-        <SidebarButton
-          icon={<ListChecks className="w-4 h-4 text-[#8b6b25]" />}
-          label="صندوق العمليات"
-          active={activeSection === "operations"}
-          onClick={() => navigateSection("operations")}
-        />
+        <SidebarGroup title="الرئيسية" active={activeSection === "" || activeSection === "operations"} defaultOpen>
+          <SidebarButton
+            icon={<LayoutDashboard className="w-4 h-4 text-primary" />}
+            label="الرئيسية والتنبيهات"
+            active={activeSection === ""}
+            onClick={() => navigateSection("")}
+          />
+          <SidebarButton
+            icon={<ListChecks className="w-4 h-4 text-[#8b6b25]" />}
+            label="صندوق العمليات"
+            active={activeSection === "operations"}
+            onClick={() => navigateSection("operations")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<Home className="w-4 h-4" />}
-          label="العقارات"
-          active={activeSection === "properties"}
-          onClick={() => navigateSection("properties")}
-        />
+        <SidebarGroup
+          title="إدارة العقارات"
+          active={
+            activeSection === "properties" ||
+            activeSection === "linked-properties" ||
+            activeSection === "subscriptions" ||
+            activeSection === "suspended-subscriptions" ||
+            activeSection === "requests"
+          }
+          defaultOpen
+        >
+          <SidebarButton
+            icon={<Home className="w-4 h-4" />}
+            label="العقارات"
+            active={activeSection === "properties"}
+            onClick={() => navigateSection("properties")}
+          />
+          <SidebarButton
+            icon={<Link className="w-4 h-4 text-amber-600" />}
+            label="العقارات المضافة"
+            active={activeSection === "linked-properties"}
+            onClick={() => navigateSection("linked-properties")}
+          />
+          <SidebarButton
+            icon={<CreditCard className="w-4 h-4" />}
+            label="الاشتراكات"
+            active={activeSection === "subscriptions"}
+            onClick={() => navigateSection("subscriptions")}
+          />
+          <SidebarButton
+            icon={<PauseCircle className="w-4 h-4 text-slate-600" />}
+            label="الاشتراكات الموقوفة"
+            active={activeSection === "suspended-subscriptions"}
+            onClick={() => navigateSection("suspended-subscriptions")}
+          />
+          <SidebarButton
+            icon={<Inbox className="w-4 h-4" />}
+            label="الطلبات"
+            active={activeSection === "requests"}
+            onClick={() => navigateSection("requests")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<Link className="w-4 h-4 text-amber-600" />}
-          label="العقارات المضافة"
-          active={activeSection === "linked-properties"}
-          onClick={() => navigateSection("linked-properties")}
-        />
+        <SidebarGroup
+          title="العمليات المالية"
+          active={
+            activeSection === "payments" ||
+            activeSection === "packages" ||
+            activeSection === "commission-policy" ||
+            activeSection === "discounts" ||
+            activeSection === "addons" ||
+            activeSection === "partner-profits" ||
+            activeSection === "fee-configs" ||
+            activeSection === "bank-accounts"
+          }
+        >
+          <SidebarButton
+            icon={<DollarSign className="w-4 h-4" />}
+            label="المدفوعات"
+            active={activeSection === "payments"}
+            onClick={() => navigateSection("payments")}
+          />
+          <SidebarButton
+            icon={<Gift className="w-4 h-4" />}
+            label="الباقات"
+            active={activeSection === "packages"}
+            onClick={() => navigateSection("packages")}
+          />
+          <SidebarButton
+            icon={<Wallet className="w-4 h-4 text-amber-700" />}
+            label="سياسة العمولات"
+            active={activeSection === "commission-policy"}
+            onClick={() => navigateSection("commission-policy")}
+          />
+          <SidebarButton
+            icon={<Gift className="w-4 h-4" />}
+            label="الخصومات"
+            active={activeSection === "discounts"}
+            onClick={() => navigateSection("discounts")}
+          />
+          <SidebarButton
+            icon={<Zap className="w-4 h-4 text-violet-600" />}
+            label="الإضافات"
+            active={activeSection === "addons"}
+            onClick={() => navigateSection("addons")}
+          />
+          <SidebarButton
+            icon={<Wallet className="w-4 h-4 text-emerald-600" />}
+            label="أرباح الشريك"
+            active={activeSection === "partner-profits"}
+            onClick={() => navigateSection("partner-profits")}
+          />
+          <SidebarButton
+            icon={<Settings2 className="w-4 h-4 text-amber-600" />}
+            label="إعدادات الرسوم"
+            active={activeSection === "fee-configs"}
+            onClick={() => navigateSection("fee-configs")}
+          />
+          <SidebarButton
+            icon={<Building2 className="w-4 h-4 text-blue-600" />}
+            label="الحسابات البنكية"
+            active={activeSection === "bank-accounts"}
+            onClick={() => navigateSection("bank-accounts")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<CreditCard className="w-4 h-4" />}
-          label="الاشتراكات"
-          active={activeSection === "subscriptions"}
-          onClick={() => navigateSection("subscriptions")}
-        />
+        <SidebarGroup
+          title="الحجوزات والعملاء"
+          active={
+            activeSection === "booking-commissions" ||
+            activeSection === "customers" ||
+            activeSection === "owner-followups" ||
+            activeSection === "property-reviews"
+          }
+        >
+          <SidebarButton
+            icon={<ReceiptText className="w-4 h-4 text-[#8b6b25]" />}
+            label="الحجوزات والعمولات"
+            active={activeSection === "booking-commissions"}
+            onClick={() => navigateSection("booking-commissions")}
+          />
+          <SidebarButton
+            icon={<Users className="w-4 h-4 text-emerald-700" />}
+            label="العملاء"
+            active={activeSection === "customers"}
+            onClick={() => navigateSection("customers")}
+          />
+          <SidebarButton
+            icon={<Users className="w-4 h-4 text-blue-700" />}
+            label="متابعة الملاك"
+            active={activeSection === "owner-followups"}
+            onClick={() => navigateSection("owner-followups")}
+          />
+          <SidebarButton
+            icon={<Star className="w-4 h-4 text-amber-600" />}
+            label="تقييمات العملاء"
+            active={activeSection === "property-reviews"}
+            onClick={() => navigateSection("property-reviews")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<PauseCircle className="w-4 h-4 text-slate-600" />}
-          label="الاشتراكات الموقوفة"
-          active={activeSection === "suspended-subscriptions"}
-          onClick={() => navigateSection("suspended-subscriptions")}
-        />
+        <SidebarGroup
+          title="التواصل والتحليلات"
+          active={
+            activeSection === "contact-analytics" ||
+            activeSection === "whatsapp" ||
+            activeSection === "analytics"
+          }
+        >
+          <SidebarButton
+            icon={<MousePointerClick className="w-4 h-4 text-green-700" />}
+            label="تحليلات التواصل"
+            active={activeSection === "contact-analytics"}
+            onClick={() => navigateSection("contact-analytics")}
+          />
+          <SidebarButton
+            icon={<MessageCircle className="w-4 h-4 text-green-600" />}
+            label="نظام الواتساب"
+            active={activeSection === "whatsapp"}
+            onClick={() => navigateSection("whatsapp")}
+          />
+          <SidebarButton
+            icon={<BarChart3 className="w-4 h-4" />}
+            label="إحصائيات"
+            active={activeSection === "analytics"}
+            onClick={() => navigateSection("analytics")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<DollarSign className="w-4 h-4" />}
-          label="المدفوعات"
-          active={activeSection === "payments"}
-          onClick={() => navigateSection("payments")}
-        />
+        <SidebarGroup
+          title="التوثيق والأمان"
+          active={
+            activeSection === "verification" ||
+            activeSection === "verification-logs" ||
+            activeSection === "backup" ||
+            activeSection === "code-backup"
+          }
+        >
+          <SidebarButton
+            icon={<Clock className="w-4 h-4" />}
+            label="نظام التحقق"
+            active={activeSection === "verification"}
+            onClick={() => navigateSection("verification")}
+          />
+          <SidebarButton
+            icon={<BarChart3 className="w-4 h-4 text-orange-500" />}
+            label="سجل التحقق"
+            active={activeSection === "verification-logs"}
+            onClick={() => navigateSection("verification-logs")}
+          />
+          <SidebarButton
+            icon={<HardDrive className="w-4 h-4" />}
+            label="النسخ الاحتياطية"
+            active={activeSection === "backup"}
+            onClick={() => navigateSection("backup")}
+          />
+          <SidebarButton
+            icon={<Code2 className="w-4 h-4" />}
+            label="نسخ الأكواد"
+            active={activeSection === "code-backup"}
+            onClick={() => navigateSection("code-backup")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<Gift className="w-4 h-4" />}
-          label="الباقات"
-          active={activeSection === "packages"}
-          onClick={() => navigateSection("packages")}
-        />
+        <SidebarGroup
+          title="المحتوى والموقع"
+          active={
+            activeSection === "occasions" ||
+            activeSection === "blog" ||
+            activeSection === "terms" ||
+            activeSection === "deploy"
+          }
+        >
+          <SidebarButton
+            icon={<Calendar className="w-4 h-4 text-amber-600" />}
+            label="المناسبات"
+            active={activeSection === "occasions"}
+            onClick={() => navigateSection("occasions")}
+          />
+          <SidebarButton
+            icon={<FileText className="w-4 h-4 text-teal-600" />}
+            label="المدونة"
+            active={activeSection === "blog"}
+            onClick={() => navigateSection("blog")}
+          />
+          <SidebarButton
+            icon={<FileText className="w-4 h-4 text-amber-700" />}
+            label="الشروط والأحكام"
+            active={activeSection === "terms"}
+            onClick={() => navigateSection("terms")}
+          />
+          <SidebarButton
+            icon={<Rocket className="w-4 h-4 text-indigo-600" />}
+            label="نظام النشر"
+            active={activeSection === "deploy"}
+            onClick={() => navigateSection("deploy")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<Gift className="w-4 h-4" />}
-          label="الخصومات"
-          active={activeSection === "discounts"}
-          onClick={() => navigateSection("discounts")}
-        />
+        <SidebarGroup
+          title="إعدادات المنصة"
+          active={activeSection === "settings" || activeSection === "feature-flags"}
+          defaultOpen
+        >
+          <SidebarButton
+            icon={<Settings className="w-4 h-4 text-primary" />}
+            label="إعدادات المنصة"
+            active={activeSection === "settings" || activeSection === "feature-flags"}
+            onClick={() => navigateSection("settings")}
+          />
+        </SidebarGroup>
 
-        <SidebarButton
-          icon={<Zap className="w-4 h-4 text-violet-600" />}
-          label="الإضافات"
-          active={activeSection === "addons"}
-          onClick={() => navigateSection("addons")}
-        />
-
-        <SidebarButton
-          icon={<Inbox className="w-4 h-4" />}
-          label="الطلبات"
-          active={activeSection === "requests"}
-          onClick={() => navigateSection("requests")}
-        />
-
-        <SidebarButton
-          icon={<MousePointerClick className="w-4 h-4 text-green-700" />}
-          label="تحليلات التواصل"
-          active={activeSection === "contact-analytics"}
-          onClick={() => navigateSection("contact-analytics")}
-        />
-
-        <SidebarButton
-          icon={<ReceiptText className="w-4 h-4 text-[#8b6b25]" />}
-          label="الحجوزات والعمولات"
-          active={activeSection === "booking-commissions"}
-          onClick={() => navigateSection("booking-commissions")}
-        />
-
-        <SidebarButton
-          icon={<Users className="w-4 h-4 text-emerald-700" />}
-          label="العملاء"
-          active={activeSection === "customers"}
-          onClick={() => navigateSection("customers")}
-        />
-
-        <SidebarButton
-          icon={<Star className="w-4 h-4 text-amber-600" />}
-          label="تقييمات العملاء"
-          active={activeSection === "property-reviews"}
-          onClick={() => navigateSection("property-reviews")}
-        />
-
-        <SidebarButton
-          icon={<BarChart3 className="w-4 h-4" />}
-          label="إحصائيات"
-          active={activeSection === "analytics"}
-          onClick={() => navigateSection("analytics")}
-        />
-
-        {/*  - زر نظام الواتساب */}
-        <SidebarButton
-          icon={<MessageCircle className="w-4 h-4 text-green-600" />}
-          label="نظام الواتساب"
-          active={activeSection === "whatsapp"}
-          onClick={() => navigateSection("whatsapp")}
-        />
-
-        <SidebarButton
-          icon={<Clock className="w-4 h-4" />}
-          label="نظام التحقق"
-          active={activeSection === "verification"}
-          onClick={() => navigateSection("verification")}
-        />
-
-        <SidebarButton
-          icon={<BarChart3 className="w-4 h-4 text-orange-500" />}
-          label="سجل التحقق"
-          active={activeSection === "verification-logs"}
-          onClick={() => navigateSection("verification-logs")}
-        />
-
-        <div className="hidden md:block h-px bg-border my-2" />
-
-        <SidebarButton
-          icon={<HardDrive className="w-4 h-4" />}
-          label="النسخ الاحتياطية"
-          active={activeSection === "backup"}
-          onClick={() => navigateSection("backup")}
-        />
-
-        <SidebarButton
-          icon={<Code2 className="w-4 h-4" />}
-          label="نسخ الأكواس"
-          active={activeSection === "code-backup"}
-          onClick={() => navigateSection("code-backup")}
-        />
-
-        <div className="hidden md:block h-px bg-border my-2" />
-
-        <SidebarButton
-          icon={<Bell className="w-4 h-4" />}
-          label="الإعدادات"
-          active={activeSection === "settings"}
-          onClick={() => navigateSection("settings")}
-        />
-
-        <SidebarButton
-          icon={<Wallet className="w-4 h-4 text-emerald-600" />}
-          label="أرباح الشريك"
-          active={activeSection === "partner-profits"}
-          onClick={() => navigateSection("partner-profits")}
-        />
-
-        <SidebarButton
-          icon={<Settings2 className="w-4 h-4 text-amber-600" />}
-          label="إعدادات الرسوم"
-          active={activeSection === "fee-configs"}
-          onClick={() => navigateSection("fee-configs")}
-        />
-
-        <SidebarButton
-          icon={<Building2 className="w-4 h-4 text-blue-600" />}
-          label="الحسابات البنكية"
-          active={activeSection === "bank-accounts"}
-          onClick={() => navigateSection("bank-accounts")}
-        />
-
-        <SidebarButton
-          icon={<Flag className="w-4 h-4 text-purple-600" />}
-          label="أعلام الميزات"
-          active={activeSection === "feature-flags"}
-          onClick={() => navigateSection("feature-flags")}
-        />
-
-        <SidebarButton
-          icon={<Calendar className="w-4 h-4 text-amber-600" />}
-          label="المناسبات"
-          active={activeSection === "occasions"}
-          onClick={() => navigateSection("occasions")}
-        />
-
-        <SidebarButton
-          icon={<FileText className="w-4 h-4 text-teal-600" />}
-          label="المدونة"
-          active={activeSection === "blog"}
-          onClick={() => navigateSection("blog")}
-        />
-
-        <SidebarButton
-          icon={<Rocket className="w-4 h-4 text-indigo-600" />}
-          label="نظام النشر"
-          active={activeSection === "deploy"}
-          onClick={() => navigateSection("deploy")}
-        />
-
-        <div className="hidden md:block h-px bg-border my-2" />
-
-        <SidebarButton
-          icon={<ArrowRight className="w-4 h-4 text-red-500" />}
-          label="رجوع للموقع"
-          active={false}
-          onClick={() => router.push("/")}
-        />
+        <div className="contents md:mt-auto md:block md:border-t md:border-border/50 md:pt-3">
+          <SidebarButton
+            icon={<ArrowRight className="w-4 h-4" />}
+            label="رجوع للموقع"
+            active={false}
+            onClick={() => router.push("/")}
+          />
+        </div>
       </aside>
 
       {/* المحتوى */}
@@ -448,12 +523,14 @@ export default function AdminDashboard({ initialSection }: { initialSection?: Ad
         {activeSection === "suspended-subscriptions" && <SuspendedSubscriptionsSection />}
         {activeSection === "payments" && <PaymentsSection />}
         {activeSection === "packages" && <PackagesSection />}
+        {activeSection === "commission-policy" && <CommissionPolicySection />}
         {activeSection === "discounts" && <DiscountsSection />}
         {activeSection === "addons" && <AdminAddonsSection />}
         {activeSection === "requests" && <RequestsSection />}
         {activeSection === "contact-analytics" && <ContactAnalyticsSection />}
         {activeSection === "booking-commissions" && <BookingCommissionsSection />}
         {activeSection === "customers" && <CustomersSection />}
+        {activeSection === "owner-followups" && <OwnerFollowupsSection />}
         {activeSection === "property-reviews" && <PropertyReviewsSection />}
         {activeSection === "analytics" && <AnalyticsContent />}
         {activeSection === "backup" && <AdminBackup />}
@@ -461,12 +538,13 @@ export default function AdminDashboard({ initialSection }: { initialSection?: Ad
         {activeSection === "whatsapp" && <AdminWhatsAppSection />}
         {activeSection === "verification" && <AdminVerificationSection />}
         {activeSection === "verification-logs" && <VerificationLogsPage />}
-        {activeSection === "settings" && <SettingsSection />}
+        {activeSection === "settings" && <PlatformSettingsSection />}
         {activeSection === "partner-profits" && <PartnerProfitsSection />}
         {activeSection === "fee-configs" && <FeeConfigsSection />}
         {activeSection === "bank-accounts" && <BankAccountsSection />}
         {activeSection === "feature-flags" && <FeatureFlagsSection />}
         {activeSection === "blog" && <AdminBlogSection />}
+        {activeSection === "terms" && <TermsSection />}
         {activeSection === "occasions" && <AdminOccasionsSection />}
         {activeSection === "deploy" && <DeploySection />}
       </main>
@@ -474,20 +552,120 @@ export default function AdminDashboard({ initialSection }: { initialSection?: Ad
   );
 }
 
+const GROUP_ICONS: Record<string, React.ReactNode> = {
+  "الرئيسية": <LayoutDashboard />,
+  "إدارة العقارات": <Building2 />,
+  "العمليات المالية": <Wallet />,
+  "الحجوزات والعملاء": <Users />,
+  "التواصل والتحليلات": <BarChart3 />,
+  "التوثيق والأمان": <ShieldCheck />,
+  "المحتوى والموقع": <FileText />,
+  "إعدادات المنصة": <Settings />,
+};
+
 function SidebarButton({ icon, label, active, onClick }: { icon: React.ReactNode; label: string; active: boolean; onClick: () => void }) {
   return (
     <button
       onClick={onClick}
-      title={label}
       aria-label={label}
-      className={`flex-shrink-0 flex items-center justify-start gap-2 px-3 py-2 md:py-2.5 rounded-lg text-xs md:text-sm whitespace-nowrap md:whitespace-normal border transition ${active
-        ? "bg-primary/10 text-primary border-primary/40"
-        : "bg-transparent text-muted-foreground hover:bg-muted/50 border-transparent hover:text-foreground"
-        }`}
+      aria-current={active ? "page" : undefined}
+      className={`group relative flex shrink-0 items-center justify-start gap-2.5 overflow-hidden rounded-lg px-3 py-2 text-[13px] font-medium transition-colors whitespace-nowrap md:w-full md:text-sm md:whitespace-normal ${
+        active
+          ? "bg-primary/10 text-primary"
+          : "bg-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+      }`}
     >
-      {icon}
+      {active ? (
+        <span aria-hidden="true" className="absolute inset-y-1.5 start-0 w-0.5 rounded-full bg-primary" />
+      ) : null}
+      <span className="flex h-4 w-4 shrink-0 items-center justify-center [&_svg]:h-4 [&_svg]:w-4 [&_svg]:text-current">
+        {icon}
+      </span>
       <span>{label}</span>
     </button>
+  );
+}
+
+function SidebarGroup({
+  title,
+  active,
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  active: boolean;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const storageKey = "adminSidebarGroups";
+  const [open, setOpen] = useState(defaultOpen);
+
+  // Load persisted group state once on the client.
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, boolean>;
+        if (typeof parsed[title] === "boolean") setOpen(parsed[title]);
+      }
+    } catch {
+      // Ignore corrupt storage; fall back to defaults.
+    }
+  }, [title]);
+
+  // Always reveal the group that contains the active section.
+  useEffect(() => {
+    if (active) setOpen(true);
+  }, [active]);
+
+  const toggle = () => {
+    setOpen((previous) => {
+      const next = !previous;
+      try {
+        const raw = localStorage.getItem(storageKey);
+        const parsed = raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+        parsed[title] = next;
+        localStorage.setItem(storageKey, JSON.stringify(parsed));
+      } catch {
+        // Persistence is best-effort only.
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div
+      className="shrink-0 md:border-t md:border-border/40 md:pt-1.5"
+      data-sidebar-group={title}
+    >
+      <button
+        type="button"
+        onClick={toggle}
+        aria-expanded={open}
+        className={`hidden md:flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-xs font-semibold transition-colors ${
+          active
+            ? "text-primary"
+            : "text-muted-foreground/80 hover:bg-muted/40 hover:text-foreground"
+        }`}
+      >
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center [&_svg]:h-3.5 [&_svg]:w-3.5 [&_svg]:text-current">
+          {GROUP_ICONS[title] ?? <LayoutDashboard />}
+        </span>
+        <span className="flex-1 text-start">{title}</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 opacity-60 transition-transform ${
+            open ? "" : "-rotate-90"
+          }`}
+        />
+      </button>
+      <div
+        className={`flex gap-1.5 md:flex-col md:gap-0.5 md:ps-1 md:pt-0.5 ${
+          open ? "md:flex" : "md:hidden"
+        }`}
+      >
+        {children}
+      </div>
+    </div>
   );
 }
 

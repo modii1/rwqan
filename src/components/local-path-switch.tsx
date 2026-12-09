@@ -509,6 +509,7 @@ function LocalPathSwitchInner() {
                     const isCurrent = current === key;
                     const isActive = activeKey === key && panelStatus === "running";
                     const isPending = pending === key;
+                    const target = panelState?.targets?.[key];
                     return (
                         <button
                             key={key}
@@ -533,7 +534,20 @@ function LocalPathSwitchInner() {
                                 {VERSIONS[key].label}
                             </span>
                             <span className="text-[10px] text-stone-600">{VERSIONS[key].title}</span>
-                            <span className="text-[10px] text-stone-500">المنفذ {VERSIONS[key].port}</span>
+                            <span className="text-[10px] text-stone-500" dir="ltr">
+                                {target
+                                    ? `${target.expectedBranch} · ${target.port}`
+                                    : `المنفذ ${VERSIONS[key].port}`}
+                            </span>
+                            {target ? (
+                                <span
+                                    className="w-full break-all text-[9px] leading-4 text-stone-500"
+                                    dir="ltr"
+                                    title={target.dir}
+                                >
+                                    {target.dir}
+                                </span>
+                            ) : null}
                         </button>
                     );
                 })}
