@@ -463,6 +463,16 @@ export async function buildSnapshotPreview(input: {
     const blockedFiles: string[] = [];
 
     for (const change of parsed) {
+      // GitHub rejects a tag that adds/updates a workflow file when pushed with
+      // the Actions GITHUB_TOKEN ("workflows" permission is not grantable to it).
+      // Workflow files are CI metadata, not app runtime, so keep them on the
+      // branch and out of the deployable snapshot.
+      if (
+        change.path.replace(/\\/g, "/").startsWith(".github/workflows/")
+      ) {
+        excludedFiles.push(change.path);
+        continue;
+      }
       let blocked = isSecretFileName(change.path);
       let category = classifyPath(change.path, blocked);
       if (!blocked && change.kind !== "deleted" && category !== "artifacts") {

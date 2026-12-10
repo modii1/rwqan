@@ -134,6 +134,34 @@ test("an untracked application file is included; artifacts are excluded and secr
   }
 });
 
+test("workflow files stay out of snapshots so evidence tags can be pushed by GITHUB_TOKEN", async () => {
+  const root = initRepo();
+  try {
+    mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      path.join(root, ".github", "workflows", "deploy-test.yml"),
+      "name: test\n",
+    );
+    const remote = fakeRemote(root);
+    const preview = await buildSnapshotPreview({
+      repoRoot: root,
+      design: "OLD",
+      workspacePath: root,
+      dependencies: remote.deps,
+    });
+    assert.equal(
+      preview.excludedFiles.includes(".github/workflows/deploy-test.yml"),
+      true,
+    );
+    assert.equal(
+      preview.includedFiles.includes(".github/workflows/deploy-test.yml"),
+      false,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a stale or pinned SHA can never be substituted for the current LOCAL snapshot", async () => {
   const root = initRepo();
   try {
