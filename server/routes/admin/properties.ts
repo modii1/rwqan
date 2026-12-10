@@ -24,6 +24,7 @@ import {
 } from "../../../shared/subscriptionType";
 import { calculateRemainingDays } from "../../utils/dateUtils";
 import { adminApprovalService } from "../../services/AdminApprovalService";
+import { ownerCompletionFollowupService } from "../../services/OwnerCompletionFollowupService";
 import {
   AdminApprovalError,
   PartialMutationError,
@@ -472,6 +473,11 @@ router.post("/api/admin/properties", async (req, res) => {
       driveFolderId: folderId,
       imageUrls: [],
     });
+    ownerCompletionFollowupService
+      .scheduleForProperty(String(created.propertyNumber))
+      .catch((error) =>
+        console.error("Owner completion follow-up scheduling failed:", error),
+      );
 
     res.json(created);
   } catch (err: any) {
