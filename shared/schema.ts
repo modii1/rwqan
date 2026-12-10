@@ -123,6 +123,11 @@ export const packageSchema = z.object({
   isActive: z.boolean().default(true),
   propertyCount: z.number().default(1), // عدد العقارات الافتراضي
   maxProperties: z.number().optional(), // الحد الأقصى للعقارات المسموح بها
+  // Package-scoped commission policy (managed from the admin policy screen).
+  commissionRateBasisPoints: z.number().int().min(0).max(10_000).optional(),
+  commissionExempt: z.boolean().optional(),
+  commissionPolicyEffectiveFrom: z.string().datetime().nullable().optional(),
+  commissionPolicyVersion: z.string().trim().min(1).max(80).optional(),
   createdAt: z.string().optional(),
 });
 
