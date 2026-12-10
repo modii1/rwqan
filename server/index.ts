@@ -9,6 +9,7 @@ import MemoryStore from "memorystore";
 import { startSmartScheduler } from "./smartScheduler";
 import { startScheduler } from "./scheduler";
 import { startBookingCommissionWorker } from "./services/BookingNotificationWorker";
+import { startOwnerCompletionFollowupWorker } from "./services/OwnerCompletionFollowupWorker";
 import { assertR2DevIsolation } from "./utils/r2";
 import next from "next";
 import cookieParser from "cookie-parser";
@@ -165,6 +166,9 @@ const handle = nextApp.getRequestHandler();
       // Booking follow-ups/commission reminders use Firestore leases and can
       // also be triggered by the authenticated external worker endpoint.
       startBookingCommissionWorker();
+
+      // Owner property-completion follow-ups (new/incomplete properties only).
+      startOwnerCompletionFollowupWorker();
 
       // Smart non-spam scheduler (twice weekly with staggered batches - safety net)
       startSmartScheduler();

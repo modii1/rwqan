@@ -5,7 +5,7 @@
  */
 
 import { firebaseService } from "../firebaseService";
-import type { Payment, InsertPayment } from "../../shared/schema";
+import type { Payment, InsertPayment, Property } from "../../shared/schema";
 import { paymobService } from "../integrations/paymob";
 import { notifyOwnerSubscriptionActivated, sendPropertyOwnerWhatsApp } from "../integrations/whatsapp";
 import {
@@ -23,7 +23,9 @@ import {
   queueVerifiedNewPropertyForAdminApproval,
   requiresInitialPropertyApproval,
   resolvePaymentPropertyPlan,
+  shouldApplyNewPropertyCompletionGrace,
 } from "../utils/paymentScenarioFlow";
+import { hasValidPropertyCreatedAt } from "../../shared/paymentCompletionPolicy";
 import { assertPropertyNotSuspended } from "./propertySuspension";
 import {
   getExactPaymobPaymentMethod,
@@ -222,7 +224,13 @@ export class PaymentService {
       const queuedSubscription = await firebaseService.getSubscriptionByPropertyNumber(
         payment.propertyNumber,
       );
-      if (!hasPriorSubscription(queuedSubscription)) {
+      if (
+        !hasPriorSubscription(queuedSubscription) ||
+        queuedSubscription?.paymentId === payment.id
+      ) {
+        // The second condition is the immediate-financial-activation case: the
+        // subscription already exists for this payment while the property is
+        // still waiting for approval. A replay must not re-run activation.
         return { outcome: "queued", alreadyProcessed: true };
       }
     }
@@ -268,11 +276,6 @@ export class PaymentService {
       });
     }
 
-    // This read-only preflight must finish before any approval or fulfillment
-    // mutation. It uses the live R2 object count and returns structured errors.
-    const { property: mainPropertyForApproval } =
-      await adminApprovalService.requireCompleteProperty(payment.propertyNumber);
-
     const currentSub = await runAdminApprovalStage(
       () =>
         firebaseService.getSubscriptionByPropertyNumber(
@@ -285,6 +288,68 @@ export class PaymentService {
           "تعذر تحميل حالة الاشتراك الحالية. حدّث الصفحة ثم حاول مرة أخرى.",
       },
     );
+
+    // Best-effort read for the grace decision only. If it fails or the property
+    // is missing, we deliberately fall through to the existing completeness
+    // preflight so its structured 404/503/422 behavior is preserved.
+    let rawProperty: Awaited<
+      ReturnType<typeof firebaseService.getPropertyByNumber>
+    > = null;
+    try {
+      rawProperty = await firebaseService.getPropertyByNumber(
+        payment.propertyNumber,
+      );
+    } catch {
+      rawProperty = null;
+    }
+
+    const graceEligible = rawProperty
+      ? shouldApplyNewPropertyCompletionGrace(rawProperty, currentSub, new Date())
+      : false;
+    if (rawProperty && !hasValidPropertyCreatedAt(rawProperty)) {
+      console.warn(
+        `[PAYMENT_GRACE] Payment ${payment.id} / property ${payment.propertyNumber} has no valid property.createdAt; completeness remains required.`,
+      );
+    } else if (graceEligible) {
+      console.log(
+        `[PAYMENT_GRACE] Payment ${payment.id} / property ${payment.propertyNumber} is a new property past the 10-day grace; allowing payment with incomplete data.`,
+      );
+    }
+
+    // This read-only preflight must finish before any approval or fulfillment
+    // mutation. It is skipped only for the approved new-property grace case;
+    // old/approved properties keep the exact existing completeness gate.
+    let mainPropertyForApproval: Property;
+    let activateSubscriptionImmediately = false;
+    if (graceEligible && rawProperty) {
+      try {
+        // A complete new property keeps the existing "wait for admin approval"
+        // behavior. The immediate financial activation is only for an actually
+        // incomplete property, so we reuse the canonical completeness check.
+        const checked = await adminApprovalService.requireCompleteProperty(
+          payment.propertyNumber,
+        );
+        mainPropertyForApproval = checked.property;
+      } catch (error) {
+        if (
+          error instanceof AdminApprovalError &&
+          error.code === "PROPERTY_INCOMPLETE"
+        ) {
+          mainPropertyForApproval = rawProperty;
+          activateSubscriptionImmediately = true;
+        } else {
+          // Property/image lookup failures stay fail-closed: no grace and no
+          // financial activation without a trustworthy completeness result.
+          throw error;
+        }
+      }
+    } else {
+      mainPropertyForApproval = (
+        await adminApprovalService.requireCompleteProperty(
+          payment.propertyNumber,
+        )
+      ).property;
+    }
     const propertyPlan = await runAdminApprovalStage(
       () => resolvePaymentPropertyPlan(payment, pkg, currentSub),
       {
@@ -320,6 +385,7 @@ export class PaymentService {
             finalAmount: payment.finalAmount || pkg.price,
             propertyPlan,
             allowedPaymentStatuses: [String(payment.status || "")],
+            activateSubscriptionImmediately,
           }),
         {
           status: 500,
@@ -338,7 +404,9 @@ export class PaymentService {
         date: new Date().toISOString(),
         propertyNumber: payment.propertyNumber,
         action: "قبول الدفع",
-        reason: "تم قبول الدفع والتحقق من البيانات - العقار الجديد ينتظر اعتماد الإدارة",
+        reason: activateSubscriptionImmediately
+          ? "تم قبول الدفع بعد 10 أيام وتفعيل الاشتراك فورًا - العقار بانتظار اعتماد الإدارة"
+          : "تم قبول الدفع والتحقق من البيانات - العقار الجديد ينتظر اعتماد الإدارة",
         admin: "النظام",
       }).catch((error) =>
         console.error("Failed to add queued-payment verification log:", error),
@@ -347,7 +415,9 @@ export class PaymentService {
         await sendPropertyOwnerWhatsApp({
           ownerPhone: mainPropertyForApproval.whatsappNumber,
           propertyNumber: payment.propertyNumber,
-          message: `تم التحقق من الدفع وبيانات العقار ${mainPropertyForApproval.name || payment.propertyNumber} بنجاح.\n\nلأن العقار جديد، سيبقى الطلب بانتظار اعتماد الإدارة قبل تفعيل الاشتراك.`,
+          message: activateSubscriptionImmediately
+            ? `تم قبول الدفع وتفعيل اشتراكك فورًا للعقار ${mainPropertyForApproval.name || payment.propertyNumber}.\n\nالعقار بانتظار اعتماد الإدارة قبل ظهوره للعامة.`
+            : `تم التحقق من الدفع وبيانات العقار ${mainPropertyForApproval.name || payment.propertyNumber} بنجاح.\n\nلأن العقار جديد، سيبقى الطلب بانتظار اعتماد الإدارة قبل تفعيل الاشتراك.`,
         }).catch(err => console.error("Failed to notify owner about pending approval:", err));
       }
       return { outcome: "queued" };
