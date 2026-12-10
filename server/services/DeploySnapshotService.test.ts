@@ -50,7 +50,7 @@ function fakeRemote(gitCwd: string) {
     },
     lsRemote: async (args) => {
       const ref = args[args.length - 1] ?? "";
-      const tag = ref.replace(/^refs\/tags\//, "");
+      const tag = ref.replace(/^refs\/tags\//, "").replace(/\*$/, "");
       const sha = tags.get(tag);
       return sha ? `${sha}\trefs/tags/${tag}` : "";
     },
@@ -327,7 +327,7 @@ test("an annotated TEST evidence tag is peeled to its commit before LIVE gating"
     const tagObject = "b".repeat(40);
     const deps: Partial<DeploySnapshotDependencies> = {
       lsRemote: async (args) => {
-        const ref = args[args.length - 1] ?? "";
+        const ref = (args[args.length - 1] ?? "").replace(/\*$/, "");
         if (ref.endsWith(`rwqan-tested/OLD/${sha}`)) {
           return [
             `${tagObject}\trefs/tags/rwqan-tested/OLD/${sha}`,

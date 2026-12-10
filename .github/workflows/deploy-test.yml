@@ -219,7 +219,7 @@ jobs:
           TESTED_TAG="rwqan-tested/${SOURCE}/${EXPECTED}"
           MARKER="RWQAN-TEST-VERIFIED: ${EXPECTED}"
 
-          REMOTE_REFS="$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}" || true)"
+          REMOTE_REFS="$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}*" || true)"
           EXISTING="$(printf '%s\n' "${REMOTE_REFS}" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t "^{}" {print $1; exit}')"
           if [ -z "${EXISTING}" ]; then
             EXISTING="$(printf '%s\n' "${REMOTE_REFS}" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t {print $1; exit}')"
@@ -247,7 +247,7 @@ jobs:
             -m "test_url: ${TEST_BASE_URL}" \
             -m "smoke: /api/site-settings /api/terms/status /terms"
           git push origin "refs/tags/${TESTED_TAG}"
-          PUSHED="$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t "^{}" {print $1; exit}')"
+          PUSHED="$(git ls-remote --tags origin "refs/tags/${TESTED_TAG}*" | awk -v t="${TESTED_TAG}" '$2 == "refs/tags/" t "^{}" {print $1; exit}')"
           if [ "${PUSHED}" != "${EXPECTED}" ]; then
             echo "::error::The pushed TEST evidence tag does not peel to ${EXPECTED}."
             exit 1

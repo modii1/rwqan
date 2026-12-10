@@ -314,7 +314,7 @@ async function readRemoteTag(
 ): Promise<{ ok: boolean; sha: string | null }> {
   try {
     const raw = await deps.lsRemote(
-      ["ls-remote", "--tags", "origin", `refs/tags/${tag}`],
+      ["ls-remote", "--tags", "origin", `refs/tags/${tag}*`],
       cwd,
     );
     const lines = raw
