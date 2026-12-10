@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { calendarMonthRange } from "./booking-calendar";
+import { commissionPolicySnapshotSchema } from "./commissionPolicy";
 
 export const BOOKING_COMMISSION_BASIS_POINTS = 1_000 as const;
 export const BASIS_POINTS_DENOMINATOR = 10_000 as const;
@@ -680,6 +681,12 @@ const bookingRecordBase = {
   followUpDueAt: isoInstantSchema,
   createdAt: isoInstantSchema,
   updatedAt: isoInstantSchema,
+  /**
+   * Additive audit snapshot of the package commission policy in force when the
+   * booking was confirmed. It never changes the legacy commission amount or
+   * timing; it is prepared for the deferred stay-completion accrual flow.
+   */
+  commissionPolicySnapshot: commissionPolicySnapshotSchema.nullable().optional(),
 };
 
 const awaitingBookingRecordSchema = z.object({

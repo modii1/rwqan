@@ -13,11 +13,21 @@ import { Home, Lightbulb, Loader2, LogIn, LogOut, LayoutDashboard, Shield, BookO
 import { Button } from "@/components/ui/button";
 import { ContactIdentityMenu } from "@/components/contact/contact-identity-menu";
 import { deriveHeaderAccountMode } from "@/components/contact/header-contact-state";
+import { useSiteSettings } from "@/components/site-settings-provider";
 import Link from "next/link";
 
 export function Header() {
     const router = useRouter();
     const queryClient = useQueryClient();
+    const siteSettings = useSiteSettings();
+    const { header: headerSettings, brand } = siteSettings;
+    const visibleHeaderHrefs = new Set(
+        headerSettings.links
+            .filter((link) => link.visible)
+            .map((link) => link.href),
+    );
+    const logoUrl =
+        headerSettings.logoUrl || brand.logoMarkUrl || brand.logoUrl || "/assets/logo-icon.png";
     const { data: session } = useSessionQuery();
     const contactIdentityQuery = useContactIdentityQuery();
     const hasResolvedContactIdentity = hasServerResolvedContactIdentity(contactIdentityQuery);
@@ -69,50 +79,65 @@ export function Header() {
     };
 
     return (
-        <header className="header-glass sticky top-0 z-50 h-[70px] overflow-visible">
+        <header
+            className={`${headerSettings.glass ? "header-glass" : "bg-background"} ${headerSettings.sticky ? "sticky top-0" : "relative"} z-50 overflow-visible`}
+            style={{ height: `${headerSettings.height}px` }}
+        >
             <div className="max-w-7xl mx-auto px-4 h-full flex items-center justify-between">
                 <Link
                     href="/"
                     className="flex items-center hover:opacity-80 transition-opacity duration-300"
                     onClick={handleHome}
                 >
-                    <img
-                        src="/assets/logo-icon.png"
-                        alt="روقـان"
-                        className="h-[80px] w-auto drop-shadow-sm"
-                    />
+                    {headerSettings.showLogo ? (
+                        <img
+                            src={logoUrl}
+                            alt={brand.name || "روقـان"}
+                            className="h-[80px] w-auto drop-shadow-sm"
+                        />
+                    ) : (
+                        <span className="text-lg font-bold text-foreground">
+                            {headerSettings.title || brand.name}
+                        </span>
+                    )}
                 </Link>
                 <nav className="flex items-center gap-0.5 sm:gap-1 md:gap-2">
-                    <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={handleHome}
-                        title="الرئيسية - مسح الفلاتر"
-                        data-testid="button-home-clear-filters"
-                        className="hover:bg-primary/10 transition-colors duration-200 rounded-xl h-10 w-10"
-                    >
-                        <Home className="w-5 h-5 text-foreground/80" />
-                    </Button>
-                    <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => router.push("/suggest")}
-                        title="اقترح لنا"
-                        className="hover:bg-primary/10 transition-colors duration-200 rounded-xl h-10 w-10"
-                    >
-                        <Lightbulb className="w-5 h-5 text-foreground/80" />
-                    </Button>
+                    {visibleHeaderHrefs.has("/") && (
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={handleHome}
+                            title="الرئيسية - مسح الفلاتر"
+                            data-testid="button-home-clear-filters"
+                            className="hover:bg-primary/10 transition-colors duration-200 rounded-xl h-10 w-10"
+                        >
+                            <Home className="w-5 h-5 text-foreground/80" />
+                        </Button>
+                    )}
+                    {visibleHeaderHrefs.has("/suggest") && (
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => router.push("/suggest")}
+                            title="اقترح لنا"
+                            className="hover:bg-primary/10 transition-colors duration-200 rounded-xl h-10 w-10"
+                        >
+                            <Lightbulb className="w-5 h-5 text-foreground/80" />
+                        </Button>
+                    )}
 
-                    <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => router.push("/blog")}
-                        title="المدونة"
-                        data-testid="button-blog"
-                        className="hover:bg-primary/10 transition-colors duration-200 rounded-xl h-10 w-10"
-                    >
-                        <BookOpen className="w-5 h-5 text-foreground/80" />
-                    </Button>
+                    {visibleHeaderHrefs.has("/blog") && (
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => router.push("/blog")}
+                            title="المدونة"
+                            data-testid="button-blog"
+                            className="hover:bg-primary/10 transition-colors duration-200 rounded-xl h-10 w-10"
+                        >
+                            <BookOpen className="w-5 h-5 text-foreground/80" />
+                        </Button>
+                    )}
 
                     {accountMode === "owner" && (
                         <Button
@@ -126,7 +151,7 @@ export function Header() {
                         </Button>
                     )}
 
-                    {accountMode === "admin" && (
+                    {headerSettings.showAdmin && accountMode === "admin" && (
                         <Button
                             variant="ghost"
                             size="icon"
@@ -153,7 +178,7 @@ export function Header() {
                             identity={contactIdentity}
                             customerName={customerName}
                         />
-                    ) : (
+                    ) : headerSettings.showLogin || isAuthenticated ? (
                         <Button
                             variant={isAuthenticated ? "outline" : "default"}
                             size="icon"
@@ -167,7 +192,7 @@ export function Header() {
                                 <LogIn className="w-5 h-5 text-white" />
                             )}
                         </Button>
-                    )}
+                    ) : null}
                 </nav>
             </div>
         </header>
