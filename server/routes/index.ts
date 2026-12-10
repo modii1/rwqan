@@ -19,6 +19,8 @@ import ownerAccountRoutes from "./owner-accounts";
 import ownerRoutes from "./owner";
 import propertiesRoutes from "./properties";
 import publicRoutes from "./public";
+import termsRoutes from "./terms";
+import siteSettingsRoutes from "./site-settings";
 import deployVersionRoutes from "./deploy-version";
 import trackingRoutes from "./tracking";
 import contactIdentityRoutes from "./contactIdentity";
@@ -36,6 +38,10 @@ import adminPropertiesRoutes from "./admin/properties";
 import adminSubscriptionsRoutes from "./admin/subscriptions";
 import adminPaymentsRoutes from "./admin/payments";
 import adminContentRoutes from "./admin/content";
+import adminTermsRoutes from "./admin/terms";
+import adminSiteSettingsRoutes from "./admin/site-settings";
+import adminCommissionPolicyRoutes from "./admin/commission-policy";
+import adminOwnerFollowupsRoutes from "./admin/owner-followups";
 import adminFinanceRoutes from "./admin/finance";
 import adminSettingsRoutes from "./admin/settings";
 import adminAddonsRoutes from "./admin/addons";
@@ -91,6 +97,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Public routes (sitemap, developer-guide, packages, suggestions, etc.)
   app.use(publicRoutes);
+  // Published Terms & Conditions (draft content is never exposed here).
+  app.use(termsRoutes);
+  // Published site settings: identity, fonts, colors, header, footer, SEO.
+  app.use(siteSettingsRoutes);
 
   // RWQAN DEPLOY: public read-only running-version probe for the DEV backend.
   // Serves only on the isolated DEV project (404 elsewhere, incl. production).
@@ -146,6 +156,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.use(adminSubscriptionsRoutes);
   app.use(adminPaymentsRoutes);
   app.use(adminContentRoutes);
+  app.use(adminTermsRoutes);
+  app.use(adminSiteSettingsRoutes);
+  app.use(adminCommissionPolicyRoutes);
+  app.use(adminOwnerFollowupsRoutes);
   app.use(adminFinanceRoutes);
   app.use(adminSettingsRoutes);
   app.use(adminAddonsRoutes);

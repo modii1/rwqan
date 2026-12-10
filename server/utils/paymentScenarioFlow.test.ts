@@ -425,6 +425,116 @@ test("activation persists and returns one canonical capped end date", async () =
   }
 });
 
+test("later approval reuses an immediately activated subscription without duplicating it", async () => {
+  const originals = {
+    getSubscriptionByPropertyNumber:
+      firebaseService.getSubscriptionByPropertyNumber,
+    claimPaymentFulfillment: firebaseService.claimPaymentFulfillment,
+    addSubscriptionToSheet: firebaseService.addSubscriptionToSheet,
+    updatePayment: firebaseService.updatePayment,
+    updateProperty: firebaseService.updateProperty,
+    updateVerificationStatus: firebaseService.updateVerificationStatus,
+    getMultiPropertySubscriptions:
+      firebaseService.getMultiPropertySubscriptions,
+    completePaymentFulfillment: firebaseService.completePaymentFulfillment,
+  };
+  const paidAt = "2026-12-01T00:00:00.000Z";
+  const paidUntil = "2026-12-31T20:59:59.999Z";
+  const existingSubscription = {
+    id: "SUB-PROP-GRACE",
+    propertyNumber: "PROP-GRACE",
+    packageId: "PKG-GRACE",
+    startDate: paidAt,
+    endDate: paidUntil,
+    status: "نشط",
+    subscriptionType: "مميز",
+    paymentId: "PAY-GRACE",
+  } as any;
+  let addSubscriptionCalls = 0;
+  let verificationWrite: any = null;
+  const propertyWrites: any[] = [];
+
+  (firebaseService as any).getSubscriptionByPropertyNumber = async () =>
+    existingSubscription;
+  // The queue path releases its short-lived claim, so the later approval sees
+  // the previous "failed" state rather than the legacy undefined state.
+  (firebaseService as any).claimPaymentFulfillment = async () => ({
+    status: "claimed",
+    token: "admin-approval-token",
+    previousState: "failed",
+  });
+  (firebaseService as any).addSubscriptionToSheet = async () => {
+    addSubscriptionCalls += 1;
+  };
+  (firebaseService as any).updatePayment = async () => undefined;
+  (firebaseService as any).updateProperty = async (_n: string, updates: any) => {
+    propertyWrites.push(updates);
+  };
+  (firebaseService as any).updateVerificationStatus = async (
+    _n: string,
+    status: string,
+  ) => {
+    verificationWrite = status;
+    return { propertyNumber: "PROP-GRACE", verificationStatus: status } as any;
+  };
+  (firebaseService as any).getMultiPropertySubscriptions = async () => [];
+  (firebaseService as any).completePaymentFulfillment = async () => undefined;
+
+  try {
+    // The admin approval handler always passes freshly calculated dates, but
+    // the subscription already created for this payment must win: no second
+    // subscription, no extension, and the original start/end stay untouched.
+    const result = await activateVerifiedPaymentSubscription({
+      payment: {
+        id: "PAY-GRACE",
+        propertyNumber: "PROP-GRACE",
+        packageId: "PKG-GRACE",
+        amount: 100,
+        finalAmount: 100,
+        status: "نجح - قيد التحقق",
+        action: "new",
+        pendingStartDate: paidAt,
+        pendingEndDate: paidUntil,
+      } as any,
+      property: { propertyNumber: "PROP-GRACE" } as any,
+      pkg: {
+        id: "PKG-GRACE",
+        name: "Grace Package",
+        duration: 30,
+        price: 100,
+        type: "premium",
+      } as any,
+      startDate: new Date(),
+      endDate: new Date(),
+      propertyPlan: emptyPropertyPlan,
+      allowedPaymentStatuses: ["نجح - قيد التحقق"],
+    });
+
+    assert.equal(addSubscriptionCalls, 0);
+    assert.equal(result.startDate, paidAt);
+    assert.equal(result.endDate, paidUntil);
+    assert.equal(verificationWrite, "approved");
+    assert.ok(
+      propertyWrites.some((update) => update.pendingPaidSubscription === false),
+    );
+  } finally {
+    firebaseService.getSubscriptionByPropertyNumber =
+      originals.getSubscriptionByPropertyNumber;
+    firebaseService.claimPaymentFulfillment =
+      originals.claimPaymentFulfillment;
+    firebaseService.addSubscriptionToSheet =
+      originals.addSubscriptionToSheet;
+    firebaseService.updatePayment = originals.updatePayment;
+    firebaseService.updateProperty = originals.updateProperty;
+    firebaseService.updateVerificationStatus =
+      originals.updateVerificationStatus;
+    firebaseService.getMultiPropertySubscriptions =
+      originals.getMultiPropertySubscriptions;
+    firebaseService.completePaymentFulfillment =
+      originals.completePaymentFulfillment;
+  }
+});
+
 test("queued downgrade retry keeps the original unlink plan after payment arrays narrow", async () => {
   const originals = {
     getSubscriptionByPropertyNumber: firebaseService.getSubscriptionByPropertyNumber,

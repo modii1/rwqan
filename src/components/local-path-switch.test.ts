@@ -38,3 +38,10 @@ test("position and visibility are persisted locally and clamped on resize", () =
   assert.match(source, /window\.localStorage\.setItem\(HIDDEN_STORAGE_KEY/);
   assert.match(source, /window\.addEventListener\("resize", handleResize\)/);
 });
+
+test("the LOCAL panel shows the real path, branch and port of each design", () => {
+  assert.match(source, /const target = panelState\?\.targets\?\.\[key\]/);
+  assert.match(source, /target\.expectedBranch/);
+  assert.match(source, /target\.dir/);
+  assert.match(source, /target\.port/);
+});

@@ -23,6 +23,7 @@ import {
 import { calculateRemainingDays } from "../utils/dateUtils";
 import { requireAdmin, requireSameOrigin } from "./middleware";
 import { hasActivePropertyHold } from "../../shared/propertyAvailability";
+import { ownerCompletionFollowupService } from "../services/OwnerCompletionFollowupService";
 import { bookingCommissionService } from "../services/BookingCommissionService";
 
 const router = Router();
@@ -199,6 +200,11 @@ router.post("/api/properties", requireSameOrigin, requireAdmin, async (req, res)
 
     const folderId = await googleDriveService.createPropertyFolder(data.propertyNumber, data.name);
     const created = await propertyService.create({ ...data, driveFolderId: folderId, imageUrls: [] });
+    ownerCompletionFollowupService
+      .scheduleForProperty(String(created.propertyNumber))
+      .catch((error) =>
+        console.error("Owner completion follow-up scheduling failed:", error),
+      );
 
     notificationService.newProperty({
       propertyNumber: data.propertyNumber,
