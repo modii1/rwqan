@@ -5,6 +5,7 @@ import type {
   BookingTiming,
   CommissionReminderOffsetDays,
 } from "../../shared/booking";
+import type { CommissionPolicySnapshot } from "../../shared/commissionPolicy";
 
 export type BookingEventType =
   | "contact_accepted"
@@ -65,6 +66,7 @@ export type BookingFollowUpDocument = BookingFollowUpRecord & {
   customerPhone: string;
   isFreeProperty: boolean;
   freeEligibilityRevokedAt?: string | null;
+  commissionPolicySnapshot?: CommissionPolicySnapshot | null;
   bookingDecision: "yes" | null;
   questionnaireStartedAt: string | null;
   activeAttemptId: string | null;
