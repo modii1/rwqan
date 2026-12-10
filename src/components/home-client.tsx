@@ -70,6 +70,11 @@ const FACILITIES = [
     "مناسبات", "شتاء", "صيف", "مكيف", "واي فاي",
 ];
 
+const ARABIC_COUNT_FORMATTER = new Intl.NumberFormat("ar-SA", {
+    useGrouping: true,
+    numberingSystem: "arab",
+});
+
 interface HomeClientProps {
     initialProperties?: Property[];
     initialOccasion?: ActiveOccasion | null;
@@ -511,7 +516,7 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                                         <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
                                         <div className="absolute bottom-3 inset-x-0 text-center">
                                             <h3 className="text-white font-bold text-sm">{city.name}</h3>
-                                            <p className="text-white/80 text-xs">{city.count.toLocaleString()} عقار</p>
+                                            <p className="text-white/80 text-xs">{ARABIC_COUNT_FORMATTER.format(city.count)} عقار</p>
                                         </div>
                                     </div>
                                 </Link>
