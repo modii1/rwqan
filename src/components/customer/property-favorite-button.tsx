@@ -2,7 +2,7 @@
 
 import { Heart, Loader2 } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
-import type { MouseEvent } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CONTACT_IDENTITY_QUERY_KEY,
@@ -35,6 +35,13 @@ export function PropertyFavoriteButton({
   const pathname = usePathname();
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  // React Query resolves the identity on the client after hydration, while SSR
+  // always renders the pending state. Keep the first client paint identical to
+  // the server HTML, then switch to the resolved favorite state after mount.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
   const identity = useQuery<ContactIdentity>({
     queryKey: CONTACT_IDENTITY_QUERY_KEY,
     queryFn: ({ signal }) => fetchContactIdentity(signal),
@@ -53,7 +60,8 @@ export function PropertyFavoriteButton({
   );
 
   if (
-    hasResolvedIdentity
+    mounted
+    && hasResolvedIdentity
     && (identity.data?.kind === "owner" || identity.data?.kind === "admin")
   ) {
     return null;
@@ -138,11 +146,13 @@ export function PropertyFavoriteButton({
     }
   };
 
-  const isBusy = identity.isPending
+  const resolvedFavorite = mounted && isFavorite;
+  const isBusy = !mounted
+    || identity.isPending
     || identity.isFetching
     || (isCustomer && (profile.isPending || profile.isFetching))
     || favoriteMutation.isPending;
-  const label = isFavorite ? "إزالة من المفضلة" : "إضافة إلى المفضلة";
+  const label = resolvedFavorite ? "إزالة من المفضلة" : "إضافة إلى المفضلة";
 
   return (
     <button
@@ -151,11 +161,11 @@ export function PropertyFavoriteButton({
       disabled={isBusy}
       aria-label={label}
       title={label}
-      aria-pressed={isFavorite}
+      aria-pressed={resolvedFavorite}
       data-testid={`button-favorite-${propertyNumber}`}
       className={cn(
         "flex h-11 w-11 items-center justify-center rounded-full border border-white/80 bg-white/90 text-[#6f6249] shadow-md backdrop-blur-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9a7623] focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-70",
-        isFavorite && "border-[#ead79e] bg-[#fff8df] text-[#9a7623]",
+        resolvedFavorite && "border-[#ead79e] bg-[#fff8df] text-[#9a7623]",
         className,
       )}
     >
@@ -163,7 +173,7 @@ export function PropertyFavoriteButton({
         <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
       ) : (
         <Heart
-          className={cn("h-5 w-5", isFavorite && "fill-current")}
+          className={cn("h-5 w-5", resolvedFavorite && "fill-current")}
           aria-hidden="true"
         />
       )}
