@@ -10,9 +10,21 @@ export default {
   theme: {
     extend: {
       borderRadius: {
-        lg: ".5625rem", /* 9px */
-        md: ".375rem", /* 6px */
-        sm: ".1875rem", /* 3px */
+        lg: "var(--radius-lg, .5625rem)", /* 9px default */
+        md: "var(--radius-md, .375rem)", /* 6px default */
+        sm: "var(--radius-sm, .1875rem)", /* 3px default */
+        xl: "var(--radius-xl, .75rem)",
+        "2xl": "var(--radius-2xl, 1rem)",
+      },
+      boxShadow: {
+        "2xs": "var(--shadow-2xs)",
+        xs: "var(--shadow-xs)",
+        sm: "var(--shadow-sm)",
+        DEFAULT: "var(--shadow)",
+        md: "var(--shadow-md)",
+        lg: "var(--shadow-lg)",
+        xl: "var(--shadow-xl)",
+        "2xl": "var(--shadow-2xl)",
       },
       colors: {
         // Flat / base colors (regular buttons)

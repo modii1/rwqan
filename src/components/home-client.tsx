@@ -48,6 +48,19 @@ import {
     getPrimaryPropertyPriceDisplay,
 } from "@shared/propertyPrice";
 import { PropertyFavoriteButton } from "@/components/customer/property-favorite-button";
+import { useSiteSettings } from "@/components/site-settings-provider";
+import {
+    isWinterCampaignActive,
+    type WinterCategoryKey,
+} from "@shared/siteSettings";
+import {
+    WinterBanner,
+    WinterCategoryFilters,
+    WinterSection,
+    buildWinterFilterCards,
+    propertyMatchesAnyWinter,
+    propertyMatchesWinterCategory,
+} from "@/components/winter-campaign";
 
 const CITIES = ["بريدة", "عنيزة", "الرس", "البكيرية", "المذنب", "البدائع", "الأسياح", "رياض الخبراء", "عيون الجواء"];
 const DIRECTIONS = ["شمال", "جنوب", "شرق", "غرب"];
@@ -86,6 +99,14 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
     const searchParams = useSearchParams();
     const featuredScrollRef = useRef<HTMLDivElement>(null);
     const citiesScrollRef = useRef<HTMLDivElement>(null);
+    const siteSettings = useSiteSettings();
+    const winter = siteSettings.winterCampaign;
+    const winterActive = isWinterCampaignActive(siteSettings);
+    const [winterCategory, setWinterCategory] = useState<
+        WinterCategoryKey | "all" | null
+    >(null);
+    const winterFiltersRef = useRef<HTMLDivElement>(null);
+    const winterResultsRef = useRef<HTMLDivElement>(null);
 
     const [searchQuery, setSearchQuery] = useState(searchParams.get("search") || "");
     const [selectedCity, setSelectedCity] = useState(
@@ -196,6 +217,14 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
             });
         }
 
+        if (winterActive && winterCategory) {
+            results = winterCategory === "all"
+                ? results.filter(propertyMatchesAnyWinter)
+                : results.filter((property) =>
+                    propertyMatchesWinterCategory(property, winterCategory),
+                );
+        }
+
         return results.filter(p => {
             if (selectedCity && selectedCity !== "all") {
                 if (normalizeArabicText(p.city) !== normalizeArabicText(selectedCity)) return false;
@@ -219,7 +248,7 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
             const bPremium = isPublicPropertyPremium(b) ? 1 : 0;
             return bPremium - aPremium;
         });
-    }, [allProperties, searchQuery, selectedCity, selectedDirection, selectedType, selectedFacilities, maxPrice, maxPriceValue]);
+    }, [allProperties, searchQuery, selectedCity, selectedDirection, selectedType, selectedFacilities, maxPrice, maxPriceValue, winterActive, winterCategory]);
 
     const premiumAll = useMemo(() =>
         filteredProperties.filter((property) => isPublicPropertyPremium(property)),
@@ -237,7 +266,74 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
     }, [premiumAll]);
 
     const featuredProperties = shuffledPremium.slice(0, 8);
-    const latestProperties = shuffledPremium.slice(0, 12);
+    const latestProperties = winterActive
+        ? allProperties.slice(0, 12)
+        : shuffledPremium.slice(0, 12);
+
+    const winterFilterCards = useMemo(
+        () => buildWinterFilterCards(allProperties, winter),
+        [allProperties, winter],
+    );
+
+    const winterSelectedProperties = useMemo(() => {
+        const numbers = winter.featuredPropertyNumbers;
+        if (!numbers.length) {
+            return filteredProperties.filter(propertyMatchesAnyWinter).slice(0, 8);
+        }
+        const byNumber = new Map(
+            allProperties.map((property) => [property.propertyNumber, property]),
+        );
+        return numbers
+            .map((number) => byNumber.get(number))
+            .filter((property): property is Property => Boolean(property))
+            .filter((property) =>
+                filteredProperties.some(
+                    (filtered) => filtered.propertyNumber === property.propertyNumber,
+                ),
+            );
+    }, [allProperties, filteredProperties, winter.featuredPropertyNumbers]);
+
+    const winterCamps = useMemo(
+        () =>
+            filteredProperties
+                .filter((property) =>
+                    propertyMatchesWinterCategory(property, "camps"),
+                )
+                .slice(0, 4),
+        [filteredProperties],
+    );
+
+    const winterChalets = useMemo(
+        () =>
+            filteredProperties
+                .filter(
+                    (property) =>
+                        propertyMatchesWinterCategory(property, "chalets") ||
+                        propertyMatchesWinterCategory(property, "resthouses"),
+                )
+                .slice(0, 4),
+        [filteredProperties],
+    );
+
+    const winterDestinations = useMemo(
+        () =>
+            filteredProperties
+                .filter(
+                    (property) =>
+                        propertyMatchesWinterCategory(property, "fire") ||
+                        propertyMatchesWinterCategory(property, "desert") ||
+                        propertyMatchesWinterCategory(property, "coffee") ||
+                        propertyMatchesWinterCategory(property, "views"),
+                )
+                .slice(0, 4),
+        [filteredProperties],
+    );
+
+    const winterHasSectionContent =
+        winterSelectedProperties.length > 0 ||
+        winterCamps.length > 0 ||
+        winterChalets.length > 0 ||
+        winterDestinations.length > 0;
 
     const cities = useMemo(() => {
         const counts: Record<string, number> = {};
@@ -280,6 +376,18 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
         setSelectedType("");
         setSelectedFacilities([]);
         setMaxPrice(maxPriceValue);
+        setWinterCategory(null);
+    };
+
+    const applyWinterCategory = (key: WinterCategoryKey | "all") => {
+        clearFilters();
+        setWinterCategory(key);
+        requestAnimationFrame(() => {
+            winterResultsRef.current?.scrollIntoView({
+                behavior: "smooth",
+                block: "start",
+            });
+        });
     };
 
     const goToProperty = (propertyNumber: string) => {
@@ -288,6 +396,50 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
         sessionStorage.setItem("homeScrollY", String(window.scrollY));
         router.push(`/property/${propertyNumber}`);
     };
+
+    const renderHomePropertyCard = (property: Property) => (
+        <PropertyCard
+            key={property.propertyNumber}
+            property={property}
+            isPremium={isPublicPropertyPremium(property)}
+            onNext={() => nextImage(property.propertyNumber)}
+            onPrev={() => prevImage(property.propertyNumber)}
+            imgIdx={getImgIdx(property.propertyNumber)}
+            onClick={() => goToProperty(property.propertyNumber)}
+            propertyImages={propertyImages}
+            className={winterActive ? "winter-card" : undefined}
+            winter={winterActive}
+        />
+    );
+
+    const ownerCta = (
+        <section className="max-w-7xl mx-auto px-4 -mt-2 mb-6">
+            <div className="overflow-hidden rounded-2xl h-48 md:h-56 relative group">
+                <img
+                    src="https://images.unsplash.com/photo-1564013799919-ab600027ffc6?w=1000&h=500&fit=crop&q=80"
+                    alt="عقار فاخر"
+                    className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
+                />
+                <div className="absolute inset-0 bg-[#1a1a2e]/70" />
+                <div className="relative h-full flex flex-col justify-center items-center px-6 md:px-10 w-full text-center">
+                    <span className="inline-block bg-[#b88d2b]/20 text-[#e8c66a] text-[10px] md:text-xs font-semibold px-3 py-1 rounded-full mb-2 backdrop-blur-sm border border-[#b88d2b]/30">
+                        لملّاك العقارات
+                    </span>
+                    <h2 className="text-xl md:text-3xl font-bold text-white mb-2 leading-tight">
+                        لديك عقار؟
+                    </h2>
+                    <p className="text-white/80 text-xs md:text-sm mb-4 leading-relaxed">
+                        سجّل عقارك في منصة روقان وابدأ باستقبال الحجوزات بكل سهولة
+                    </p>
+                    <Link href="/subscription">
+                        <Button className="bg-gradient-to-l from-[#b88d2b] to-[#d4a837] hover:from-[#9a7623] hover:to-[#b88d2b] text-white font-bold rounded-full px-6 text-xs md:text-sm h-10 shadow-lg shadow-[#b88d2b]/25 transition-all duration-300 hover:shadow-xl hover:shadow-[#b88d2b]/30 hover:-translate-y-0.5">
+                            اشترك الآن ←
+                        </Button>
+                    </Link>
+                </div>
+            </div>
+        </section>
+    );
 
     useEffect(() => {
         const savedScroll = sessionStorage.getItem("homeScrollY");
@@ -322,7 +474,7 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
         });
     };
 
-    const hasActiveFilters = !!(searchQuery.trim() || selectedCity || selectedDirection || selectedType || selectedFacilities.length > 0 || maxPrice < maxPriceValue);
+    const hasActiveFilters = !!(searchQuery.trim() || selectedCity || selectedDirection || selectedType || selectedFacilities.length > 0 || maxPrice < maxPriceValue || winterCategory);
 
     const scrollContainer = (ref: React.RefObject<HTMLDivElement | null>, dir: "left" | "right") => {
         if (ref.current) {
@@ -399,8 +551,115 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
 
     return (
         <>
-        <div className="min-h-screen bg-[#fafafa]">
+        <div className={`min-h-screen ${winterActive ? "winter-home" : "bg-[#fafafa]"}`}>
+            {winterActive && (
+                <div className="mx-auto max-w-7xl px-4 pt-4">
+                    <WinterBanner
+                        campaign={winter}
+                        cards={winterFilterCards}
+                        activeKey={winterCategory}
+                        onSelect={applyWinterCategory}
+                    />
+                </div>
+            )}
+
+            {winterActive && (
+                <section className="mx-auto max-w-7xl px-4 pt-5">
+                    <div className="winter-search rounded-2xl border border-[#e5dac9] bg-white/95 p-3 shadow-lg shadow-[#0b1b2b]/5 backdrop-blur md:p-4">
+                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,0.8fr)_minmax(0,0.8fr)_auto] lg:items-center">
+                            <div className="relative sm:col-span-2 lg:col-span-1">
+                                <Search className="absolute right-3 top-1/2 h-5 w-5 -translate-y-1/2 text-[#9ca3af]" />
+                                <Input
+                                    placeholder="ابحث عن مخيم أو شاليه أو جلسة..."
+                                    value={searchQuery}
+                                    onChange={(event) => setSearchQuery(event.target.value)}
+                                    onKeyDown={(event) => {
+                                        if (event.key === "Enter") handleSearch();
+                                    }}
+                                    className="h-12 rounded-xl border-[#e5dac9] bg-[#fbf8f2] pr-11 text-sm"
+                                />
+                            </div>
+                            <select
+                                value={selectedType}
+                                onChange={(event) => setSelectedType(event.target.value)}
+                                aria-label="نوع العقار"
+                                className="h-12 w-full rounded-xl border border-[#e5dac9] bg-[#fbf8f2] px-3 text-sm text-foreground outline-none transition focus:border-[#b8763e] focus:ring-2 focus:ring-[#b8763e]/20"
+                            >
+                                <option value="">كل الأنواع</option>
+                                {TYPES.map((t) => (
+                                    <option key={t} value={t}>{t}</option>
+                                ))}
+                            </select>
+                            <select
+                                value={selectedDirection}
+                                onChange={(event) => setSelectedDirection(event.target.value)}
+                                aria-label="اتجاه العقار"
+                                className="h-12 w-full rounded-xl border border-[#e5dac9] bg-[#fbf8f2] px-3 text-sm text-foreground outline-none transition focus:border-[#b8763e] focus:ring-2 focus:ring-[#b8763e]/20"
+                            >
+                                <option value="">كل الاتجاهات</option>
+                                {DIRECTIONS.map((d) => (
+                                    <option key={d} value={d}>{d}</option>
+                                ))}
+                            </select>
+                            <Button
+                                onClick={handleSearch}
+                                className="h-12 w-full rounded-xl bg-[#b8763e] px-7 text-sm font-bold text-white hover:bg-[#a76532] sm:col-span-2 lg:col-span-1 lg:w-auto"
+                            >
+                                عرض النتائج
+                            </Button>
+                        </div>
+                    </div>
+                </section>
+            )}
+
+            {winterActive && winterFilterCards.length > 1 && (
+                <div ref={winterFiltersRef} className="mx-auto max-w-7xl px-4 pt-7">
+                    <WinterCategoryFilters
+                        cards={winterFilterCards}
+                        activeKey={winterCategory}
+                        onSelect={applyWinterCategory}
+                    />
+                </div>
+            )}
+
+            {winterActive && winterHasSectionContent && (
+                <div
+                    ref={winterResultsRef}
+                    className="mx-auto max-w-7xl space-y-8 px-4 py-10"
+                >
+                    <WinterSection
+                        id="winter-featured"
+                        title="عقارات مختارة للشتاء"
+                        subtitle="اختيارات روقان لأجمل ليالي الشتاء"
+                        properties={winterSelectedProperties}
+                        renderProperty={renderHomePropertyCard}
+                    />
+                    <WinterSection
+                        id="winter-camps"
+                        title="مخيمات وخيام مميزة"
+                        subtitle="خيام شتوية وجلسات برية"
+                        properties={winterCamps}
+                        renderProperty={renderHomePropertyCard}
+                    />
+                    <WinterSection
+                        id="winter-chalets"
+                        title="شاليهات واستراحات للأجواء الباردة"
+                        subtitle="دفء وخصوصية للعائلة"
+                        properties={winterChalets}
+                        renderProperty={renderHomePropertyCard}
+                    />
+                    <WinterSection
+                        id="winter-destinations-list"
+                        title="وجهات وجلسات مميزة"
+                        subtitle="نار وحطب وقهوة وإطلالات شتوية"
+                        properties={winterDestinations}
+                        renderProperty={renderHomePropertyCard}
+                    />
+                </div>
+            )}
+
             {/* Hero Section */}
+            {!winterActive && (
             <section className="bg-white pb-6">
                 <div className="max-w-7xl mx-auto px-4 pt-8 md:pt-12">
                     <div className="text-center mb-6">
@@ -413,36 +672,13 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                     </div>
                 </div>
             </section>
+            )}
 
             {/* CTA Banner */}
-            <section className="max-w-7xl mx-auto px-4 -mt-2 mb-6">
-                <div className="overflow-hidden rounded-2xl h-48 md:h-56 relative group">
-                    <img
-                        src="https://images.unsplash.com/photo-1564013799919-ab600027ffc6?w=1000&h=500&fit=crop&q=80"
-                        alt="عقار فاخر"
-                        className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
-                    />
-                    <div className="absolute inset-0 bg-[#1a1a2e]/70" />
-                    <div className="relative h-full flex flex-col justify-center items-center px-6 md:px-10 w-full text-center">
-                        <span className="inline-block bg-[#b88d2b]/20 text-[#e8c66a] text-[10px] md:text-xs font-semibold px-3 py-1 rounded-full mb-2 backdrop-blur-sm border border-[#b88d2b]/30">
-                            لملّاك العقارات
-                        </span>
-                        <h2 className="text-xl md:text-3xl font-bold text-white mb-2 leading-tight">
-                            لديك عقار؟
-                        </h2>
-                        <p className="text-white/80 text-xs md:text-sm mb-4 leading-relaxed">
-                            سجّل عقارك في منصة روقان وابدأ باستقبال الحجوزات بكل سهولة
-                        </p>
-                        <Link href="/subscription">
-                            <Button className="bg-gradient-to-l from-[#b88d2b] to-[#d4a837] hover:from-[#9a7623] hover:to-[#b88d2b] text-white font-bold rounded-full px-6 text-xs md:text-sm h-10 shadow-lg shadow-[#b88d2b]/25 transition-all duration-300 hover:shadow-xl hover:shadow-[#b88d2b]/30 hover:-translate-y-0.5">
-                                اشترك الآن ←
-                            </Button>
-                        </Link>
-                    </div>
-                </div>
-            </section>
+            {!winterActive && ownerCta}
 
             {/* Search Card */}
+            {!winterActive && (
             <section className="max-w-7xl mx-auto px-4 mb-8">
                 <div className="bg-white rounded-2xl shadow-md border border-gray-100 p-4 md:p-6">
                     <div className="relative mb-3">
@@ -491,18 +727,30 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                     </Button>
                 </div>
             </section>
+            )}
 
             {/* Cities Section */}
             {cities.length > 0 && (
                 <section className="max-w-7xl mx-auto px-4 mb-8">
                     <h2 className="text-xl font-bold text-[#1a1a1a] mb-4">المدن</h2>
                     <div className="relative">
-                        <div ref={citiesScrollRef} className="flex gap-3 overflow-x-hidden pb-2">
+                        <div
+                            ref={citiesScrollRef}
+                            className={
+                                winterActive
+                                    ? "grid grid-cols-2 gap-3 sm:grid-cols-4"
+                                    : "flex gap-3 overflow-x-hidden pb-2"
+                            }
+                        >
                             {cities.map((city) => (
                                 <Link
                                     key={city.name}
                                     href={`/properties?city=${encodeURIComponent(city.name)}`}
-                                    className="group flex-shrink-0 w-36 md:w-44"
+                                    className={
+                                        winterActive
+                                            ? "group min-w-0"
+                                            : "group flex-shrink-0 w-36 md:w-44"
+                                    }
                                 >
                                     <div className="relative overflow-hidden rounded-2xl aspect-[3/4] bg-gray-100">
                                         <img
@@ -522,18 +770,22 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                                 </Link>
                             ))}
                         </div>
-                        <button
-                            onClick={() => scrollContainer(citiesScrollRef, "left")}
-                            className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 bg-white rounded-full shadow-md flex items-center justify-center hover:bg-gray-50 transition-colors z-10"
-                        >
-                            <ChevronLeft className="w-4 h-4 text-gray-600" />
-                        </button>
-                        <button
-                            onClick={() => scrollContainer(citiesScrollRef, "right")}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 bg-white rounded-full shadow-md flex items-center justify-center hover:bg-gray-50 transition-colors z-10"
-                        >
-                            <ChevronRight className="w-4 h-4 text-gray-600" />
-                        </button>
+                        {!winterActive && (
+                            <button
+                                onClick={() => scrollContainer(citiesScrollRef, "left")}
+                                className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 bg-white rounded-full shadow-md flex items-center justify-center hover:bg-gray-50 transition-colors z-10"
+                            >
+                                <ChevronLeft className="w-4 h-4 text-gray-600" />
+                            </button>
+                        )}
+                        {!winterActive && (
+                            <button
+                                onClick={() => scrollContainer(citiesScrollRef, "right")}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 bg-white rounded-full shadow-md flex items-center justify-center hover:bg-gray-50 transition-colors z-10"
+                            >
+                                <ChevronRight className="w-4 h-4 text-gray-600" />
+                            </button>
+                        )}
                     </div>
                 </section>
             )}
@@ -725,7 +977,7 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
             })()}
 
             {/* Featured Properties - Horizontal Scroll */}
-            {featuredProperties.length > 0 && !activeOccasion && (
+            {featuredProperties.length > 0 && !activeOccasion && !(winterActive && featuredProperties.length < 2) && (
                 <section className="max-w-7xl mx-auto px-4 mb-8">
                     <div className="flex items-center justify-between mb-4">
                         <h2 className="text-xl font-bold text-[#1a1a1a]">العروض المميزة</h2>
@@ -749,6 +1001,8 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                                         imgIdx={getImgIdx(p.propertyNumber)}
                                         onClick={() => goToProperty(p.propertyNumber)}
                                         propertyImages={propertyImages}
+                                        className={winterActive ? "winter-card" : undefined}
+                                        winter={winterActive}
                                     />
                                 </div>
                             ))}
@@ -760,7 +1014,9 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
             {/* Latest Properties Grid */}
             <section className="max-w-7xl mx-auto px-4 pb-10">
                 <div className="flex items-center justify-between mb-4">
-                    <h2 className="text-xl font-bold text-[#1a1a1a]">أحدث العقارات</h2>
+                    <h2 className="text-xl font-bold text-[#1a1a1a]">
+                        {winterActive ? "استكشف عقارات روقان" : "أحدث العقارات"}
+                    </h2>
                     <Link href="/properties" className="flex items-center gap-1 text-sm text-[#b88d2b] font-medium hover:underline">
                         عرض الكل
                         <ChevronLeft className="w-4 h-4" />
@@ -785,6 +1041,8 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                                 imgIdx={getImgIdx(p.propertyNumber)}
                                 onClick={() => goToProperty(p.propertyNumber)}
                                 propertyImages={propertyImages}
+                                className={winterActive ? "winter-card" : undefined}
+                                winter={winterActive}
                             />
                         ))}
                     </div>
@@ -794,6 +1052,8 @@ export default function HomeClient({ initialProperties, initialOccasion, initial
                     </div>
                 )}
             </section>
+
+            {winterActive && ownerCta}
         </div>
 
         {/* Scroll to top button */}
@@ -849,23 +1109,26 @@ interface PropertyCardProps {
     imgIdx: number;
     onClick: () => void;
     propertyImages: Map<string, string[]>;
+    className?: string;
+    winter?: boolean;
 }
 
-function PropertyCard({ property, isPremium, onNext, onPrev, imgIdx, onClick, propertyImages }: PropertyCardProps) {
+function PropertyCard({ property, isPremium, onNext, onPrev, imgIdx, onClick, propertyImages, className, winter }: PropertyCardProps) {
     const imageUrl = getCachedPropertyImage(property.propertyNumber, imgIdx, propertyImages);
     const mainPrice = getPrimaryPropertyPriceDisplay(property.prices);
     const publicLabel = getPublicPropertyLabel(property);
+    const facilities = Array.isArray(property.facilities) ? property.facilities.slice(0, 2) : [];
 
     return (
         <Card
-            className="group overflow-hidden rounded-2xl cursor-pointer transition-shadow hover:shadow-lg border-0 shadow-sm"
+            className={`group overflow-hidden rounded-2xl cursor-pointer transition-shadow hover:shadow-lg border-0 shadow-sm ${className || ""}`}
             onClick={onClick}
         >
             <div className="relative">
                 <img
                     src={imageUrl}
                     alt={publicLabel}
-                    className="w-full h-40 md:h-48 object-cover"
+                    className={`w-full object-cover ${winter ? "h-44 md:h-52" : "h-40 md:h-48"}`}
                     onError={(e) => {
                         (e.target as HTMLImageElement).src = PROPERTY_IMAGE_PLACEHOLDER;
                     }}
@@ -901,22 +1164,44 @@ function PropertyCard({ property, isPremium, onNext, onPrev, imgIdx, onClick, pr
                 </div>
             </div>
 
-            <div className="p-3">
-                {isPremium && (
+            <div className={`p-3.5 ${winter ? "space-y-2" : ""}`}>
+                {(isPremium || winter) && (
                     <h3 className="font-bold text-[#1a1a1a] text-sm mb-1 line-clamp-1">
                         {publicLabel}
                     </h3>
                 )}
 
-                <div className="flex items-center gap-1 text-[#6b6b6b] mb-2">
+                <div className="flex items-center gap-1 text-[#6b6b6b]">
                     <MapPin className="w-3 h-3 flex-shrink-0" />
                     <span className="text-xs truncate">
-                        {property.location || property.city}
+                        {property.city}
+                        {winter && property.direction ? ` · ${property.direction}` : ""}
+                        {!winter && (property.location || "") ? ` · ${property.location}` : ""}
                     </span>
                 </div>
 
-                <div className="flex items-center justify-between">
-                    <PriceDisplay amount={mainPrice} size="md" />
+                {winter && facilities.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                        {facilities.map((facility) => (
+                            <span
+                                key={facility}
+                                className="rounded-full bg-[#f4eee3] px-2 py-0.5 text-[10px] font-semibold text-[#6b4d35]"
+                            >
+                                {facility}
+                            </span>
+                        ))}
+                    </div>
+                )}
+
+                <div className="flex items-end justify-between pt-1">
+                    <div>
+                        {winter && (
+                            <p className="mb-0.5 text-[10px] font-semibold text-muted-foreground">
+                                تبدأ من
+                            </p>
+                        )}
+                        <PriceDisplay amount={mainPrice} size="md" />
+                    </div>
                     {isPremium && (
                         <span className="-ml-3 bg-[#f5f0e4] text-[#b88d2b] text-xs font-bold pl-3 pr-4 py-1.5 rounded-tr-full">مميز</span>
                     )}
