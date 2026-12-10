@@ -101,14 +101,16 @@ function EnvironmentBadge({
   environment: string;
   testId?: string;
 }) {
-  const live = environment === "LIVE";
+  // The TEST label was removed from the finance UI by request. LIVE keeps its
+  // warning badge; TEST renders nothing at all.
+  if (environment !== "LIVE") return null;
   return (
     <Badge
-      variant={live ? "destructive" : "secondary"}
+      variant="destructive"
       className="text-xs"
       data-testid={testId ?? "environment-badge"}
     >
-      {live ? "بيئة LIVE" : "بيئة TEST"}
+      بيئة LIVE
     </Badge>
   );
 }

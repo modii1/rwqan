@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { propertyService, subscriptionService, discountService, notificationService, contentService, occasionService } from "../services";
 import { firebaseService } from "../firebaseService";
+import { ownerCompletionFollowupService } from "../services/OwnerCompletionFollowupService";
 import {
   R2ImageStorageUnavailableError,
   r2,
@@ -216,6 +217,13 @@ router.post("/api/properties/register", async (req, res) => {
     };
 
     const created = await propertyService.create(newProperty);
+    // Best-effort immediate enrollment; the admin worker also backfills recent
+    // new properties and the sequence is idempotent.
+    ownerCompletionFollowupService
+      .scheduleForProperty(String(newProperty.propertyNumber))
+      .catch((error) =>
+        console.error("Owner completion follow-up scheduling failed:", error),
+      );
     // Establish a fresh owner session only after creation succeeds. A session
     // store failure must not turn the durable registration into an apparent
     // failure that encourages the owner to submit the same property again.
